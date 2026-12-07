@@ -18,7 +18,6 @@ package conformance
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,12 +26,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
-	clienttesting "k8s.io/client-go/testing"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	cpfake "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/fake"
 )
@@ -40,6 +37,8 @@ import (
 const (
 	testDecisions = "decisions"
 	testScheduler = "scheduler"
+	// testSampleSlice is how messages name sampleDecision("d", ...).
+	testSampleSlice = testDecisions + "/d"
 )
 
 func sampleDecision(name, scheduler string) *cp.PlacementDecision {
@@ -76,8 +75,8 @@ func decisionSlice(index int, profiles ...string) *cp.PlacementDecision {
 	return d
 }
 
-// decisionOptions serves both APIs and seeds two ClusterProfiles plus the given
-// decisions, so the same options can select either profile or both.
+// decisionOptions serves both APIs, seeds two ClusterProfiles plus the given
+// decisions, and selects the PlacementDecision profile with no claimed features.
 func decisionOptions(
 	t *testing.T,
 	decisions ...runtime.Object,
@@ -95,11 +94,15 @@ func decisionOptions(
 	})
 	o.DecisionNamespace = testDecisions
 	o.SchedulerName = testScheduler
+	o.APIs = []string{PlacementDecisionAPI}
+	o.SupportedFeatures = nil
 	return o, k, c
 }
 
 func TestUnitDefaultSelectionIsClusterProfile(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = nil
+	o.SupportedFeatures = SupportedFeatureNames()
 	reports, err := RunAll(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +117,6 @@ func TestUnitDefaultSelectionIsClusterProfile(t *testing.T) {
 
 func TestUnitPlacementDecisionRun(t *testing.T) {
 	o, k, c := decisionOptions(t, decisionSlice(1, "b"), decisionSlice(0, "a"), sampleDecision("other", testOther))
-	o.APIs = []string{PlacementDecisionAPI}
 	o.SupportedFeatures = featuresOf(placementDecisionCatalog)
 	r, err := Run(context.Background(), o)
 	if err != nil {
@@ -137,13 +139,7 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	if err = ValidateReport(r, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, actions := range [][]clienttesting.Action{k.Actions(), c.Actions()} {
-		for _, action := range actions {
-			if action.GetVerb() != "get" && action.GetVerb() != "list" {
-				t.Fatalf("observer wrote resources: %+v", action)
-			}
-		}
-	}
+	assertReadOnly(t, k, c)
 
 	r.Environment.ObservedDecisions = nil
 	if err = ValidateReport(r, true); err == nil {
@@ -153,48 +149,40 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 
 func TestUnitPlacementDecisionSetup(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		change func(*Options, *kubefake.Clientset)
-		id     string
-		out    Outcome
+		name          string
+		change        func(*Options, *kubefake.Clientset)
+		id            string
+		out           Outcome
+		errorContains string
 	}{
 		{"missing decision namespace", func(o *Options, k *kubefake.Clientset) {
 			o.DecisionNamespace = ""
-		}, CheckPlacementDecisionAPIAvailability, Unknown},
+		}, CheckPlacementDecisionAPIAvailability, Unknown, "decision-namespace is required"},
 		{"ClusterProfile feature claimed", func(o *Options, k *kubefake.Clientset) {
 			o.SupportedFeatures = []string{Joined}
-		}, CheckPlacementDecisionAPIAvailability, Unknown},
+		}, CheckPlacementDecisionAPIAvailability, Unknown, `"Joined" is not offered by the selected profiles`},
 		{"API not served", func(o *Options, k *kubefake.Clientset) {
 			k.Resources[0].APIResources = k.Resources[0].APIResources[:1]
-		}, CheckPlacementDecisionAPIAvailability, Failed},
+		}, CheckPlacementDecisionAPIAvailability, Failed, ""},
 		{"cluster scoped API", func(o *Options, k *kubefake.Clientset) {
 			k.Resources[0].APIResources[1].Namespaced = false
-		}, CheckPlacementDecisionNamespaced, Failed},
+		}, CheckPlacementDecisionNamespaced, Failed, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, k, _ := decisionOptions(t, sampleDecision("d", testScheduler))
-			o.APIs = []string{PlacementDecisionAPI}
-			o.SupportedFeatures = nil
 			tc.change(&o, k)
 			r, err := Run(context.Background(), o)
-			if err == nil || findResult(t, r, tc.id).Outcome != tc.out {
+			if err == nil || !strings.Contains(err.Error(), tc.errorContains) || findResult(t, r, tc.id).Outcome != tc.out {
 				t.Fatalf("err=%v check=%+v", err, findResult(t, r, tc.id))
 			}
 		})
-	}
-
-	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
-	o.APIs = []string{PlacementDecisionAPI}
-	o.SupportedFeatures = []string{Joined}
-	if _, err := Run(context.Background(), o); err == nil ||
-		!strings.Contains(err.Error(), `"Joined" is not offered by the selected profiles`) {
-		t.Fatalf("feature of an unselected profile: %v", err)
 	}
 }
 
 func TestUnitBothProfilesWritePerAPIReports(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
 	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.SupportedFeatures = SupportedFeatureNames()
 	if _, err := RunAll(context.Background(), o); err == nil ||
 		!strings.Contains(err.Error(), "per-api") {
 		t.Fatalf("several profiles were written to one report: %v", err)
@@ -237,8 +225,6 @@ func TestUnitBothProfilesWritePerAPIReports(t *testing.T) {
 
 func TestUnitReportValidatedAgainstItsOwnProfile(t *testing.T) {
 	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
-	o.APIs = []string{PlacementDecisionAPI}
-	o.SupportedFeatures = nil
 	r, err := Run(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +263,10 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		d.Name = name
 		return d
 	}
+	unindexed := func(d *cp.PlacementDecision) *cp.PlacementDecision {
+		delete(d.Labels, cp.DecisionIndexLabel)
+		return d
+	}
 	for _, tc := range []struct {
 		name      string
 		decisions []runtime.Object
@@ -302,13 +292,8 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "ClusterProfiles cannot be listed",
 			decisions: []runtime.Object{decisionSlice(0, "a")},
-			change: func(o *Options, c *cpfake.Clientset) {
-				c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
-					resource := cp.ClusterProfileSchemeGroupVersionResource.GroupResource()
-					return true, nil, apierrors.NewForbidden(resource, "", errors.New("denied"))
-				})
-			},
-			id: CheckReferenceResolution, out: Unknown, message: "Cannot list ClusterProfiles in inventory",
+			change:    func(o *Options, c *cpfake.Clientset) { denyProfileList(c) },
+			id:        CheckReferenceResolution, out: Unknown, message: "Cannot list ClusterProfiles in inventory",
 		},
 		{
 			name:      "ClusterProfile listed in two slices",
@@ -356,13 +341,9 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			id:        CheckDecisionIndexOrdering, out: Failed, message: "decision-index 1 is missing",
 		},
 		{
-			name: "slice without decision-index in an ordered decision",
-			decisions: []runtime.Object{decisionSlice(0, "a"), func() runtime.Object {
-				d := decisionSlice(1, "b")
-				delete(d.Labels, cp.DecisionIndexLabel)
-				return d
-			}()},
-			id: CheckDecisionIndexOrdering, out: Failed, message: "has no decision-index",
+			name:      "slice without decision-index in an ordered decision",
+			decisions: []runtime.Object{decisionSlice(0, "a"), unindexed(decisionSlice(1, "b"))},
+			id:        CheckDecisionIndexOrdering, out: Failed, message: "has no decision-index",
 		},
 		{
 			name:      "decision-index that consumers cannot sort",
@@ -382,18 +363,18 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "no placement-key",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
-			id:        CheckPlacementKeyPresence, out: NotSupported, message: "decisions/d",
+			id:        CheckPlacementKeyPresence, out: NotSupported, message: testSampleSlice,
 		},
 		{
 			name:      "no schedulerName",
 			decisions: []runtime.Object{sampleDecision("d", "")},
 			change:    func(o *Options, c *cpfake.Clientset) { o.SchedulerName = "" },
-			id:        CheckSchedulerNamePresence, out: NotSupported, message: "decisions/d",
+			id:        CheckSchedulerNamePresence, out: NotSupported, message: testSampleSlice,
 		},
 		{
 			name:      "decision without a reason",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
-			id:        CheckDecisionReasonPresence, out: NotSupported, message: "decisions/d",
+			id:        CheckDecisionReasonPresence, out: NotSupported, message: testSampleSlice,
 		},
 		{
 			name:      "name does not match decision-index",
@@ -413,7 +394,6 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _, c := decisionOptions(t, tc.decisions...)
-			o.APIs = []string{PlacementDecisionAPI}
 			o.SupportedFeatures = featuresOf(placementDecisionCatalog)
 			o.RunMode = Development
 			if tc.change != nil {
@@ -439,7 +419,6 @@ func TestUnitOCMShapedDecisions(t *testing.T) {
 		return d
 	}
 	o, _, _ := decisionOptions(t, ocm("app-decision-1", "a"), ocm("app-decision-2", "b"))
-	o.APIs = []string{PlacementDecisionAPI}
 	o.SupportedFeatures = []string{WorkloadScopedDecisions, SchedulerName}
 	o.RunMode = Development
 	r, err := Run(context.Background(), o)

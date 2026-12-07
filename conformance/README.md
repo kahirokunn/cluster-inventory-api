@@ -377,14 +377,16 @@ layout, reproduction requirements, and matrix generation commands.
 
 ## Contributing to Conformance
 
-Conformance requirements and supported feature names are defined in
-[catalog.go](catalog.go), with observation logic in [checks.go](checks.go).
+ClusterProfile requirements and features are defined in [catalog.go](catalog.go),
+with observation logic in [checks.go](checks.go). PlacementDecision requirements,
+features, and checks are in [placementdecision.go](placementdecision.go).
 Each requirement records its specification reference, level, and scope. Add
 checks for requirements supported by the referenced specification and keep
 implementation-specific setup in the implementation's test suite.
 
 When changing a check, cover conforming and non-conforming observations, missing
-prerequisites, and access errors in [suite_test.go](suite_test.go). Changes to
+prerequisites, and access errors in [suite_test.go](suite_test.go) for ClusterProfile
+or [placementdecision_test.go](placementdecision_test.go) for PlacementDecision. Changes to
 report acceptance or matrix generation belong in [report_test.go](report_test.go).
 Keep the observer read-only and preserve the distinction between a failed check
 and an environment that prevents verification.
