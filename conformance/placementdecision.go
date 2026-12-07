@@ -39,6 +39,7 @@ const (
 )
 
 const placementDecisionKEP = "keps/sig-multicluster/5313-placement-decision-api/README.md"
+const decisionRevisionLabel = "multicluster.x-k8s.io/decision-revision"
 
 func placementDecisionRef(anchor string) string {
 	return kepRef(PlacementDecisionSpecRevision, placementDecisionKEP, anchor)
@@ -76,7 +77,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckDecisionKeyCorrelation,
-		Description: "Slices of a decision spanning several slices carry a non-empty decision-key",
+		Description: "All slices of a multi-slice decision share the same non-empty decision-key",
 		Level:       LevelMust,
 		Scope:       ScopeDecision,
 		Ref:         placementDecisionRef("slicing"),
@@ -157,26 +158,31 @@ var placementDecisionProducer = profile{
 	observe:         observePlacementDecisions,
 }
 
-// decisionGroup is what a consumer reads as one decision: the slices sharing a
-// decision-key, or a single slice without one.
+// Slices belong to one revision and correlate by key or by a claimed name base.
 type decisionGroup struct {
-	key    string
-	slices []cp.PlacementDecision
+	key      string // common decision-key, empty when absent or conflicting
+	revision string
+	slices   []cp.PlacementDecision
 }
 
 func (g decisionGroup) name() string {
 	if g.key == "" {
 		return sliceName(g.slices[0])
 	}
-	return "decision-key " + strconv.Quote(g.key)
+	name := "decision-key " + strconv.Quote(g.key)
+	if g.revision != "" {
+		name += " revision " + strconv.Quote(g.revision)
+	}
+	return name
 }
 
 type decisionSnapshot struct {
 	discovered
 	// decisions are the slices published by the scheduler under test, sorted by name.
-	decisions []cp.PlacementDecision
-	groups    []decisionGroup
-	listError error
+	decisions         []cp.PlacementDecision
+	groups            []decisionGroup
+	sliceNamesClaimed bool
+	listError         error
 	// profiles are the ClusterProfiles in every namespace a reference points to.
 	profiles      map[types.NamespacedName]bool
 	profileErrors map[string]error
@@ -191,6 +197,7 @@ func observePlacementDecisions(
 		return nil, err
 	}
 	var s decisionSnapshot
+	s.sliceNamesClaimed = slices.Contains(o.SupportedFeatures, DeterministicSliceNames)
 	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
 	s.listError = s.apiError
 	if s.apiError == nil {
@@ -206,7 +213,7 @@ func observePlacementDecisions(
 		}
 	}
 	slices.SortFunc(s.decisions, func(a, b cp.PlacementDecision) int { return strings.Compare(a.Name, b.Name) })
-	s.groups = groupDecisions(s.decisions)
+	s.groups = groupDecisions(s.decisions, s.sliceNamesClaimed)
 	s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
 	for _, d := range s.decisions {
 		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
@@ -214,21 +221,53 @@ func observePlacementDecisions(
 	return func(req Requirement) TestResult { return checkDecisions(req, s) }, nil
 }
 
-func groupDecisions(decisions []cp.PlacementDecision) []decisionGroup {
-	groups := []decisionGroup{}
-	byKey := map[string]int{}
-	for _, d := range decisions {
+func groupDecisions(decisions []cp.PlacementDecision, sliceNamesClaimed bool) []decisionGroup {
+	// A slice can connect two previously separate groups through its key and name.
+	// Keep a representative slice for each group until all connections are known.
+	parent := make([]int, len(decisions))
+	root := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	type identity struct{ value, revision string }
+	keys, bases := map[identity]int{}, map[identity]int{}
+	connect := func(i int, seen map[identity]int, value, revision string) {
+		id := identity{value, revision}
+		if first, ok := seen[id]; ok {
+			parent[root(i)] = root(first)
+		} else {
+			seen[id] = i
+		}
+	}
+	for i, d := range decisions {
+		parent[i] = i
+		revision := d.Labels[decisionRevisionLabel]
+		if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
+			connect(i, keys, key, revision)
+		}
+		if sliceNamesClaimed {
+			if base, index := splitSliceName(d.Name); index != "" {
+				connect(i, bases, base, revision)
+			}
+		}
+	}
+	var groups []decisionGroup
+	byRoot := map[int]int{}
+	for i, d := range decisions {
+		r := root(i)
+		g, ok := byRoot[r]
 		key := d.Labels[cp.DecisionKeyLabel]
-		if key == "" {
-			groups = append(groups, decisionGroup{slices: []cp.PlacementDecision{d}})
-			continue
+		if !ok {
+			g = len(groups)
+			byRoot[r] = g
+			groups = append(groups, decisionGroup{key: key, revision: d.Labels[decisionRevisionLabel]})
+		} else if groups[g].key != key {
+			groups[g].key = ""
 		}
-		if i, ok := byKey[key]; ok {
-			groups[i].slices = append(groups[i].slices, d)
-			continue
-		}
-		byKey[key] = len(groups)
-		groups = append(groups, decisionGroup{key: key, slices: []cp.PlacementDecision{d}})
+		groups[g].slices = append(groups[g].slices, d)
 	}
 	return groups
 }
@@ -306,7 +345,7 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	case CheckReferenceUniqueness:
 		return checkUniqueReferences(req, s.groups)
 	case CheckDecisionKeyCorrelation:
-		return checkDecisionKeys(req, s.decisions)
+		return checkDecisionKeys(req, s)
 	case CheckDecisionIndexOrdering:
 		return checkIndexOrdering(req, s.groups)
 	case CheckPlacementKeyPresence:
@@ -369,21 +408,63 @@ func checkUniqueReferences(req Requirement, groups []decisionGroup) TestResult {
 	return outcome(req, Passed, "")
 }
 
-// checkDecisionKeys can only see a multi-slice decision through its labels: a
-// decision-index above 0 means slice 0 exists too, so the key is required. An
-// empty key groups nothing, so it counts as missing.
-func checkDecisionKeys(req Requirement, decisions []cp.PlacementDecision) TestResult {
-	violations := []string{}
-	for _, d := range decisions {
-		index := decimalIndex(d.Labels[cp.DecisionIndexLabel])
-		if index != "" && index != "0" && d.Labels[cp.DecisionKeyLabel] == "" {
+func checkDecisionKeys(req Requirement, s decisionSnapshot) TestResult {
+	var violations []string
+	for _, g := range s.groups {
+		if len(g.slices) > 1 && g.key == "" {
+			var labels []string
+			for _, d := range g.slices {
+				labels = append(labels, fmt.Sprintf("%s (decision-key %q)", sliceName(d), d.Labels[cp.DecisionKeyLabel]))
+			}
+			violations = append(violations, "Slices must share a non-empty decision-key: "+strings.Join(labels, ", "))
+		}
+	}
+	byKey := map[string][]*cp.PlacementDecision{}
+	for i, d := range s.decisions {
+		if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
+			byKey[key] = append(byKey[key], &s.decisions[i])
+		} else if index := decimalIndex(d.Labels[cp.DecisionIndexLabel]); index != "" && index != "0" {
 			violations = append(violations, fmt.Sprintf("%s: decision-index %s has no decision-key", sliceName(d), index))
 		}
 	}
 	if len(violations) > 0 {
 		return outcome(req, Failed, strings.Join(violations, "; "))
 	}
+	var incomplete []string
+	for _, key := range slices.Sorted(maps.Keys(byKey)) {
+		if index := firstUnverifiedSliceIndex(byKey[key], s.sliceNamesClaimed); index != "" {
+			incomplete = append(incomplete, fmt.Sprintf("Cannot verify index %s for decision-key %q", index, key))
+		}
+	}
+	if len(incomplete) > 0 {
+		return outcome(req, Skipped, strings.Join(incomplete, "; "))
+	}
 	return outcome(req, Passed, "")
+}
+
+// A published index implies earlier positions. A claimed name can identify a slice whose label is absent.
+// Pool slices with the same key across revisions, since an in-place reschedule may update one slice at a time.
+func firstUnverifiedSliceIndex(decisions []*cp.PlacementDecision, sliceNamesClaimed bool) string {
+	labeled, named := map[string]bool{}, map[string]bool{}
+	for _, d := range decisions {
+		if value, present := d.Labels[cp.DecisionIndexLabel]; present {
+			if index := decimalIndex(value); index != "" {
+				labeled[index] = true
+			}
+		} else if sliceNamesClaimed {
+			if _, index := splitSliceName(d.Name); index != "" {
+				named[index] = true
+			}
+		}
+	}
+	for i := 0; len(labeled) > 0; i++ {
+		index := strconv.Itoa(i)
+		if !labeled[index] && !named[index] {
+			return index
+		}
+		delete(labeled, index)
+	}
+	return ""
 }
 
 func checkIndexOrdering(req Requirement, groups []decisionGroup) TestResult {

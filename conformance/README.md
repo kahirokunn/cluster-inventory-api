@@ -66,29 +66,41 @@ test setup must establish that correspondence.
 
 This profile observes the PlacementDecisions a scheduler publishes in the
 selected decision namespace, optionally narrowed to one `schedulerName`. A
-decision is the set of slices sharing a `multicluster.x-k8s.io/decision-key`, or
-a single slice without one.
+decision can span multiple slices with the same `multicluster.x-k8s.io/decision-key`.
+During a reschedule, the suite checks key correlation across revisions. It checks
+target uniqueness and slice ordering within each key and `multicluster.x-k8s.io/decision-revision`,
+so the same ClusterProfile can appear in both the old and new results.
 
 | Checks | Objects inspected | Requirement |
 | --- | --- | --- |
 | API availability and namespace scope | API discovery and access to the decision namespace | Required |
 | ClusterProfile reference resolution | Every `clusterProfileRef`, in the namespace it names or else the decision's own | Names an existing ClusterProfile |
 | ClusterProfile reference uniqueness | All slices of a decision | Each ClusterProfile listed at most once |
-| Decision key correlation | Slices carrying `decision-key` or `decision-index` | A slice with `decision-index` above 0 has a non-empty `decision-key` |
+| Decision key correlation | Published keys and indexes, plus slice names when `DeterministicSliceNames` is claimed | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
 
-A decision-index above 0 shows that a decision spans several slices, which the
-KEP requires to share a `decision-key`. A single slice needs neither label.
+A single-slice decision needs neither label. A positive `decision-index` proves
+that a slice belongs to a multi-slice decision, so an empty or missing key on
+that slice fails the check. If key `job` has indexes 0 and 2 and the observer
+cannot identify slice 1 with that key, the check is skipped. This gives an
+otherwise passing report a partial result even when ordering is unclaimed.
+
+When the scheduler claims `DeterministicSliceNames`, names such as `job-0` and
+`job-1` in the same revision identify slices of one decision. Missing or
+different keys on those slices fail the check even if both omit the index label.
+The observer also checks the identified slices together for duplicate targets,
+ordering, and workload labels.
+If a slice has a key and omits the index label, its name can also confirm its
+position when another slice publishes an index.
 
 #### Out of scope for PlacementDecision
 
-- Slices of one decision that carry no labels, or different keys without
-  `decision-index`: only the scheduler knows they belong together.
+- Without a claimed naming scheme, similarly named objects alone cannot establish
+  that they belong to the same decision.
 - Lifecycle over time: creating or deleting slices as decisions change, and
   deleting every slice when a decision ends.
 - Consumer behavior, including treating decisions as read only.
-- Stable ordering of `decisions` to reduce churn, and `decision-revision`, which
-  the KEP describes for consumers but does not define.
+- Stable ordering of `decisions` to reduce churn.
 - Decision groups, proposed in
   [enhancements#6452](https://github.com/kubernetes/enhancements/pull/6452) and not
   part of the pinned revision.

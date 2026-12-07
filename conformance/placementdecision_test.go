@@ -147,6 +147,165 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	}
 }
 
+func TestUnitDecisionKeyMissingOnFirstSlice(t *testing.T) {
+	first := decisionSlice(0, "a")
+	delete(first.Labels, cp.DecisionKeyLabel)
+	o, _, _ := decisionOptions(t, first, decisionSlice(1, "b"))
+	r, err := Run(context.Background(), o)
+	if err == nil || r.Result != Partial {
+		t.Fatalf("unverified correlation: result=%s err=%v", r.Result, err)
+	}
+	check := findResult(t, r, CheckDecisionKeyCorrelation)
+	if check.Outcome != Skipped || !strings.Contains(check.Message, `decision-key "app"`) {
+		t.Fatalf("unverified key not identified: %+v", check)
+	}
+	if err := ValidateReport(r, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnitDecisionKeyCorrelation(t *testing.T) {
+	slice := func(name, key, index, revision string) *cp.PlacementDecision {
+		d := sampleDecision(name, testScheduler)
+		d.Decisions = []cp.ClusterDecision{}
+		d.Labels = map[string]string{}
+		if key != "" {
+			d.Labels[cp.DecisionKeyLabel] = key
+		}
+		if index != "" {
+			d.Labels[cp.DecisionIndexLabel] = index
+		}
+		if revision != "" {
+			d.Labels[decisionRevisionLabel] = revision
+		}
+		return d
+	}
+	first := slice("job-0", "job", "", "")
+	unkeyed := slice("job-1", "", "", "")
+	unkeyedFirst := slice("job-0", "", "", "")
+	otherKey := slice("job-1", "other", "", "")
+	emptyKey := slice("job-1", "", "", "")
+	emptyKey.Labels[cp.DecisionKeyLabel] = ""
+	for _, tc := range []struct {
+		name       string
+		claimNames bool
+		slices     []runtime.Object
+		outcome    Outcome
+		result     Result
+		message    string
+	}{
+		{"names establish a decision with no keys", true,
+			[]runtime.Object{unkeyedFirst, unkeyed}, Failed, Failure, "job-1"},
+		{"one named slice is missing its key", true,
+			[]runtime.Object{first, unkeyed}, Failed, Failure, "job-1"},
+		{"one named slice has an empty key", true,
+			[]runtime.Object{first, emptyKey}, Failed, Failure, "job-1"},
+		{"named slices disagree on their key", true,
+			[]runtime.Object{first, otherKey}, Failed, Failure, "job-1"},
+		{"similar names alone do not correlate independent decisions", false,
+			[]runtime.Object{first, otherKey}, Passed, Success, ""},
+		{"one slice needs no key or index", true, []runtime.Object{unkeyedFirst}, Passed, Success, ""},
+		{"same base in separate revisions", true,
+			[]runtime.Object{slice("job-0", "before", "", "old"), slice("job-1", "after", "", "new")}, Passed, Success, ""},
+		{"a middle index could belong to a different decision", false, []runtime.Object{
+			slice("job-0", "job", "0", ""), slice("job-2", "job", "2", ""),
+			slice("job-1", "other", "1", ""), slice("other-0", "other", "0", ""),
+		}, Skipped, Partial, "index 1"},
+		{"a named violation takes precedence over a gap", true, []runtime.Object{
+			first, otherKey, slice("pending-2", "pending", "2", ""),
+		}, Failed, Failure, "job-1"},
+		{"a shared key spans a revision change", false, []runtime.Object{
+			slice("job-0", "job", "0", "new"), slice("job-1", "job", "1", "old"),
+		}, Passed, Success, ""},
+		{"a named slice at index 3 cannot account for missing index 1", true, []runtime.Object{
+			slice("job-0", "job", "0", ""), slice("job-2", "job", "2", ""), slice("job-3", "job", "", ""),
+		}, Skipped, Partial, "index 1"},
+		{"names without index labels impose no ordering", true, []runtime.Object{
+			slice("job-3", "job", "", ""), slice("job-5", "job", "", ""),
+		}, Passed, Success, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t, tc.slices...)
+			if tc.claimNames {
+				o.SupportedFeatures = []string{DeterministicSliceNames}
+			}
+			r, err := Run(context.Background(), o)
+			check := findResult(t, r, CheckDecisionKeyCorrelation)
+			if check.Outcome != tc.outcome || !strings.Contains(check.Message, tc.message) ||
+				r.Result != tc.result || (err == nil) != (tc.result == Success) {
+				t.Fatalf("key check=%+v, result=%s, err=%v", check, r.Result, err)
+			}
+		})
+	}
+}
+
+func TestUnitPlacementDecisionRevisions(t *testing.T) {
+	makeSlice := func(revision string, index int) *cp.PlacementDecision {
+		d := decisionSlice(index, "a")
+		d.Name = revision + "-" + strconv.Itoa(index)
+		d.Labels[decisionRevisionLabel] = revision
+		return d
+	}
+	for _, tc := range []struct {
+		name   string
+		slices []runtime.Object
+		want   Result
+	}{
+		{"shared target across revisions", []runtime.Object{makeSlice("old", 0), makeSlice("new", 0)}, Success},
+		{"duplicate target within revision", []runtime.Object{makeSlice("new", 0), makeSlice("new", 1)}, Failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t, tc.slices...)
+			o.SupportedFeatures = []string{OrderedDecisionSlices, DeterministicSliceNames}
+			r, _ := Run(context.Background(), o)
+			if r.Result != tc.want {
+				t.Fatalf("result %s, want %s: %+v", r.Result, tc.want, r.Profiles[0].Tests)
+			}
+			if tc.want == Failure && findResult(t, r, CheckReferenceUniqueness).Outcome != Failed {
+				t.Fatal("duplicate in the same revision was not reported")
+			}
+		})
+	}
+}
+
+func TestUnitDecisionChecksUseClaimedNamesAndKeys(t *testing.T) {
+	for _, key := range []string{"other", ""} {
+		t.Run("second-key="+key, func(t *testing.T) {
+			first, second := decisionSlice(0, "a"), decisionSlice(1, "a")
+			second.Labels[cp.DecisionKeyLabel] = key
+			second.Labels[cp.PlacementKeyLabel] = "other-workload"
+			o, _, _ := decisionOptions(t, first, second)
+			o.SupportedFeatures = []string{DeterministicSliceNames, OrderedDecisionSlices, WorkloadScopedDecisions}
+			r, _ := Run(context.Background(), o)
+			for id, want := range map[string]Outcome{
+				CheckDecisionKeyCorrelation: Failed, CheckReferenceUniqueness: Failed,
+				CheckPlacementKeyPresence: Failed, CheckDecisionIndexOrdering: Passed, CheckSliceNameMatchesIndex: Passed,
+			} {
+				if got := findResult(t, r, id); got.Outcome != want {
+					t.Errorf("%s: got %+v, want %s", id, got, want)
+				}
+			}
+			if r.Result != Failure {
+				t.Errorf("overall result = %s", r.Result)
+			}
+		})
+	}
+}
+
+func TestUnitSliceCanConnectTwoDecisionGroups(t *testing.T) {
+	first, second, link := decisionSlice(0, "a"), decisionSlice(0, "a"), decisionSlice(1, "b")
+	first.Name, second.Name, link.Name = "alpha-0", "beta-0", "beta-1"
+	second.Labels[cp.DecisionKeyLabel] = "other"
+	o, _, _ := decisionOptions(t, first, second, link)
+	o.SupportedFeatures = []string{DeterministicSliceNames}
+	r, _ := Run(context.Background(), o)
+	duplicates := findResult(t, r, CheckReferenceUniqueness)
+	if duplicates.Outcome != Failed || !strings.Contains(duplicates.Message, "alpha-0") ||
+		!strings.Contains(duplicates.Message, "beta-0") {
+		t.Fatalf("expected duplicate target across the connected slices: %+v", duplicates)
+	}
+}
+
 func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
 	for _, labeled := range []bool{false, true} {
 		t.Run("index-label="+strconv.FormatBool(labeled), func(t *testing.T) {
@@ -175,11 +334,25 @@ func TestUnitSliceNamesIdentifyDistinctPositions(t *testing.T) {
 	first.Name, alias.Name = "job-0", "job-00"
 	delete(first.Labels, cp.DecisionIndexLabel)
 	delete(alias.Labels, cp.DecisionIndexLabel)
-	o, _, _ := decisionOptions(t, first, alias)
-	o.SupportedFeatures = []string{DeterministicSliceNames}
-	r, _ := Run(context.Background(), o)
-	if names := findResult(t, r, CheckSliceNameMatchesIndex); names.Outcome != NotSupported || r.Result != Failure {
-		t.Fatalf("names=%+v, result=%s", names, r.Result)
+	for _, tc := range []struct {
+		revision string
+		outcome  Outcome
+		result   Result
+	}{
+		{"old", NotSupported, Failure},
+		{"new", Passed, Success},
+	} {
+		t.Run(tc.revision, func(t *testing.T) {
+			first.Labels[decisionRevisionLabel] = "old"
+			alias.Labels[decisionRevisionLabel] = tc.revision
+			o, _, _ := decisionOptions(t, first, alias)
+			o.SupportedFeatures = []string{DeterministicSliceNames}
+			r, _ := Run(context.Background(), o)
+			names := findResult(t, r, CheckSliceNameMatchesIndex)
+			if names.Outcome != tc.outcome || r.Result != tc.result {
+				t.Fatalf("names=%+v, result=%s", names, r.Result)
+			}
+		})
 	}
 }
 
@@ -368,6 +541,16 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "empty decision-key on a single slice",
 			decisions: []runtime.Object{labeled(decisionSlice(0, "a"), cp.DecisionKeyLabel, "")},
+			id:        CheckDecisionKeyCorrelation, out: Passed,
+		},
+		{
+			name:      "only later slices share a key",
+			decisions: []runtime.Object{decisionSlice(1, "a"), decisionSlice(2, "b")},
+			id:        CheckDecisionKeyCorrelation, out: Skipped,
+		},
+		{
+			name:      "first slice shares the key but has no index",
+			decisions: []runtime.Object{unindexed(decisionSlice(0, "a")), decisionSlice(1, "b")},
 			id:        CheckDecisionKeyCorrelation, out: Passed,
 		},
 		{
