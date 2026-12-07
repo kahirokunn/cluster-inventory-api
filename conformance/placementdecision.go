@@ -84,7 +84,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckDecisionIndexOrdering,
-		Description: "decision-index numbers the slices of a decision 0, 1, 2, ... without gaps or duplicates",
+		Description: "Multiple slices of one decision revision have consecutive decision-index values starting at zero",
 		Level:       LevelShould,
 		Feature:     OrderedDecisionSlices,
 		Scope:       ScopeDecision,
@@ -467,60 +467,105 @@ func firstUnverifiedSliceIndex(decisions []*cp.PlacementDecision, sliceNamesClai
 	return ""
 }
 
-func checkIndexOrdering(req Requirement, groups []decisionGroup) TestResult {
-	problems := []string{}
-	ordered := 0
+// firstMissingIndex is also the length of the observed consecutive prefix.
+func firstMissingIndex[T any](indexes map[string]T) int {
+	for i := 0; ; i++ {
+		if _, ok := indexes[strconv.Itoa(i)]; !ok {
+			return i
+		}
+	}
+}
+
+// An in-place update can leave earlier positions visible only in another revision of the same key.
+func observedIndexPrefixes(groups []decisionGroup) map[string]int {
+	byKey := map[string]map[string]bool{}
 	for _, g := range groups {
-		issues := []string{}
-		bySlice := map[string][]string{}
-		uses := false
+		if g.key == "" {
+			continue
+		}
+		if byKey[g.key] == nil {
+			byKey[g.key] = map[string]bool{}
+		}
 		for _, d := range g.slices {
-			value, present := d.Labels[cp.DecisionIndexLabel]
-			index := decimalIndex(value)
-			uses = uses || present
-			switch {
-			case !present:
-				issues = append(issues, sliceName(d)+" has no decision-index")
-			case index == "":
-				issues = append(issues, fmt.Sprintf("%s has decision-index %q, not a non-negative integer",
-					sliceName(d), value))
-			default:
-				bySlice[index] = append(bySlice[index], sliceName(d))
+			if index := decimalIndex(d.Labels[cp.DecisionIndexLabel]); index != "" {
+				byKey[g.key][index] = true
 			}
 		}
+	}
+	prefixes := map[string]int{}
+	for key, indexes := range byKey {
+		prefixes[key] = firstMissingIndex(indexes)
+	}
+	return prefixes
+}
+
+func checkIndexOrdering(req Requirement, groups []decisionGroup) TestResult {
+	prefixes := observedIndexPrefixes(groups)
+	var problems, incomplete []string
+	observedSequence := false
+	for _, g := range groups {
+		uses, issues, gap := checkRevisionIndexes(g, prefixes[g.key])
 		if !uses {
 			continue
 		}
-		ordered++
-		for _, index := range slices.Sorted(maps.Keys(bySlice)) {
-			if len(bySlice[index]) > 1 {
-				issues = append(issues, fmt.Sprintf("decision-index %s is on %s", index, strings.Join(bySlice[index], ", ")))
-			}
-		}
-		for want := range len(bySlice) {
-			if _, ok := bySlice[strconv.Itoa(want)]; ok {
-				continue
-			}
-			if want == 0 {
-				issues = append(issues,
-					"decision-index does not start at 0; slice 0 is missing or carries a different decision-key")
-			} else {
-				issues = append(issues, fmt.Sprintf("decision-index %d is missing", want))
-			}
-			break
-		}
+		observedSequence = observedSequence || len(g.slices) > 1
 		for _, issue := range issues {
 			problems = append(problems, g.name()+": "+issue)
 		}
-	}
-	if ordered == 0 {
-		return outcome(req, Skipped, "No decision uses decision-index")
+		if gap != "" {
+			incomplete = append(incomplete, g.name()+": "+gap)
+		}
 	}
 	if len(problems) > 0 {
-		// A snapshot taken during a reschedule can also see a partial update.
 		return outcome(req, Failed, "Inconsistent when observed: "+strings.Join(problems, "; "))
 	}
+	if len(incomplete) > 0 {
+		return outcome(req, Skipped, strings.Join(incomplete, "; "))
+	}
+	if !observedSequence {
+		return outcome(req, Skipped, "No multi-slice decision revision uses decision-index")
+	}
 	return outcome(req, Passed, "")
+}
+
+// checkRevisionIndexes distinguishes an observed violation from a gap accounted for by another revision.
+func checkRevisionIndexes(g decisionGroup, observedPrefix int) (uses bool, problems []string, incomplete string) {
+	byIndex := map[string][]string{}
+	withinPrefix := true
+	for _, d := range g.slices {
+		value, present := d.Labels[cp.DecisionIndexLabel]
+		uses = uses || present
+		index := decimalIndex(value)
+		switch {
+		case !present:
+			problems = append(problems, sliceName(d)+" has no decision-index")
+		case index == "":
+			problems = append(problems, fmt.Sprintf("%s has decision-index %q, not a non-negative integer", sliceName(d), value))
+		default:
+			byIndex[index] = append(byIndex[index], sliceName(d))
+			n, err := strconv.Atoi(index)
+			withinPrefix = withinPrefix && err == nil && n < observedPrefix
+		}
+	}
+	for _, index := range slices.Sorted(maps.Keys(byIndex)) {
+		if names := byIndex[index]; len(names) > 1 {
+			problems = append(problems, fmt.Sprintf("decision-index %s is on %s", index, strings.Join(names, ", ")))
+		}
+	}
+	if missing := firstMissingIndex(byIndex); missing < len(byIndex) {
+		if withinPrefix {
+			incomplete = fmt.Sprintf("index %d is visible only in another revision", missing)
+		} else {
+			// Earlier gaps in this revision may already be visible elsewhere under the same key.
+			missing = max(missing, observedPrefix)
+			if missing == 0 {
+				problems = append(problems, "slice 0 is missing from the observed decision")
+			} else {
+				problems = append(problems, fmt.Sprintf("decision-index %d is missing", missing))
+			}
+		}
+	}
+	return uses, problems, incomplete
 }
 
 func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {

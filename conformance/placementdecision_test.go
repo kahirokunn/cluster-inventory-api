@@ -251,7 +251,7 @@ func TestUnitPlacementDecisionRevisions(t *testing.T) {
 		slices []runtime.Object
 		want   Result
 	}{
-		{"shared target across revisions", []runtime.Object{makeSlice("old", 0), makeSlice("new", 0)}, Success},
+		{"shared target across single-slice revisions", []runtime.Object{makeSlice("old", 0), makeSlice("new", 0)}, Partial},
 		{"duplicate target within revision", []runtime.Object{makeSlice("new", 0), makeSlice("new", 1)}, Failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,6 +263,39 @@ func TestUnitPlacementDecisionRevisions(t *testing.T) {
 			}
 			if tc.want == Failure && findResult(t, r, CheckReferenceUniqueness).Outcome != Failed {
 				t.Fatal("duplicate in the same revision was not reported")
+			}
+			if tc.want == Partial && findResult(t, r, CheckReferenceUniqueness).Outcome != Passed {
+				t.Fatal("shared target across revisions was reported as a duplicate")
+			}
+		})
+	}
+}
+
+func TestUnitOrderedSlicesNeedMultiSliceEvidence(t *testing.T) {
+	first, second := decisionSlice(0, "a"), decisionSlice(1, "b")
+	first.Labels[decisionRevisionLabel] = "old"
+	second.Labels[decisionRevisionLabel] = "new"
+	for _, tc := range []struct {
+		name    string
+		objects []runtime.Object
+		request bool
+		order   Outcome
+		result  Result
+	}{
+		{"one slice", []runtime.Object{first}, true, Skipped, Partial},
+		{"one slice without a claim", []runtime.Object{first}, false, Skipped, Success},
+		{"rolling revision", []runtime.Object{first, second}, true, Skipped, Partial},
+		{"gap across all revisions", []runtime.Object{first, decisionSlice(2, "b")}, true, Failed, Failure},
+		{"complete ordered revision", []runtime.Object{decisionSlice(0, "a"), decisionSlice(1, "b")}, true, Passed, Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t, tc.objects...)
+			if tc.request {
+				o.SupportedFeatures = []string{OrderedDecisionSlices}
+			}
+			r, _ := Run(context.Background(), o)
+			if got := findResult(t, r, CheckDecisionIndexOrdering); got.Outcome != tc.order || r.Result != tc.result {
+				t.Fatalf("ordering=%+v, result=%s", got, r.Result)
 			}
 		})
 	}
