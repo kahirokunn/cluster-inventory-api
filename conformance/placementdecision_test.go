@@ -147,6 +147,42 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	}
 }
 
+func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
+	for _, labeled := range []bool{false, true} {
+		t.Run("index-label="+strconv.FormatBool(labeled), func(t *testing.T) {
+			first, second := decisionSlice(0, "a"), decisionSlice(1, "b")
+			first.Name, second.Name = "job-000", "job-001"
+			features := []string{DeterministicSliceNames}
+			if labeled {
+				first.Labels[cp.DecisionIndexLabel] = "00"
+				features = append(features, OrderedDecisionSlices)
+			} else {
+				delete(first.Labels, cp.DecisionIndexLabel)
+				delete(second.Labels, cp.DecisionIndexLabel)
+			}
+			o, _, _ := decisionOptions(t, first, second)
+			o.SupportedFeatures = features
+			r, err := Run(context.Background(), o)
+			if got := findResult(t, r, CheckSliceNameMatchesIndex); got.Outcome != Passed || r.Result != Success || err != nil {
+				t.Fatalf("name check=%+v, result=%s, err=%v", got, r.Result, err)
+			}
+		})
+	}
+}
+
+func TestUnitSliceNamesIdentifyDistinctPositions(t *testing.T) {
+	first, alias := decisionSlice(0, "a"), decisionSlice(0, "b")
+	first.Name, alias.Name = "job-0", "job-00"
+	delete(first.Labels, cp.DecisionIndexLabel)
+	delete(alias.Labels, cp.DecisionIndexLabel)
+	o, _, _ := decisionOptions(t, first, alias)
+	o.SupportedFeatures = []string{DeterministicSliceNames}
+	r, _ := Run(context.Background(), o)
+	if names := findResult(t, r, CheckSliceNameMatchesIndex); names.Outcome != NotSupported || r.Result != Failure {
+		t.Fatalf("names=%+v, result=%s", names, r.Result)
+	}
+}
+
 func TestUnitUnimplementedPlacementDecisionCheck(t *testing.T) {
 	o, _, _ := decisionOptions(t, decisionSlice(0, "a"))
 	check, err := observePlacementDecisions(context.Background(), o, &ConformanceReport{})
@@ -361,8 +397,14 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		},
 		{
 			name:      "decision-index that consumers cannot sort",
-			decisions: []runtime.Object{labeled(decisionSlice(0, "a"), cp.DecisionIndexLabel, "01")},
+			decisions: []runtime.Object{labeled(decisionSlice(0, "a"), cp.DecisionIndexLabel, "1a")},
 			id:        CheckDecisionIndexOrdering, out: Failed, message: "not a non-negative integer",
+		},
+		{
+			name: "padded and unpadded labels identify the same slice index",
+			decisions: []runtime.Object{decisionSlice(0), decisionSlice(1, "a"),
+				labeled(decisionSlice(2, "b"), cp.DecisionIndexLabel, "01")},
+			id: CheckDecisionIndexOrdering, out: Failed, message: "decision-index 1 is on",
 		},
 		{
 			name:      "no decision-index",
@@ -399,6 +441,21 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			name:      "decision without a reason",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
 			id:        CheckDecisionReasonPresence, out: NotSupported, message: testSampleSlice,
+		},
+		{
+			name:      "slice names with no index labels",
+			decisions: []runtime.Object{unindexed(decisionSlice(0, "a")), unindexed(decisionSlice(1, "b"))},
+			id:        CheckSliceNameMatchesIndex, out: Passed,
+		},
+		{
+			name:      "unindexed slice has a different base",
+			decisions: []runtime.Object{decisionSlice(0, "a"), renamed(unindexed(decisionSlice(1, "b")), "other-1")},
+			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/other-1",
+		},
+		{
+			name:      "unindexed slice has a non-numeric suffix",
+			decisions: []runtime.Object{renamed(unindexed(decisionSlice(0, "a")), "app-last")},
+			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/app-last",
 		},
 		{
 			name:      "name does not match decision-index",

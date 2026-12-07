@@ -115,7 +115,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckSliceNameMatchesIndex,
-		Description: "Slices of a decision are named <base>-<decision-index>",
+		Description: "Slice names share a base and identify distinct numeric indexes matching decision-index when set",
 		Level:       LevelInformative,
 		Feature:     DeterministicSliceNames,
 		Scope:       ScopeDecision,
@@ -274,15 +274,20 @@ func sliceName(d cp.PlacementDecision) string {
 	return types.NamespacedName{Namespace: d.Namespace, Name: d.Name}.String()
 }
 
-// decisionIndex reads a slice's decision-index. valid requires a plain
-// non-negative decimal, the form consumers can sort by.
-func decisionIndex(d cp.PlacementDecision) (index int, present, valid bool) {
-	value, present := d.Labels[cp.DecisionIndexLabel]
-	if !present {
-		return 0, false, false
+// decimalIndex removes leading zeros and returns "" for anything other than decimal digits.
+func decimalIndex(value string) string {
+	if value == "" {
+		return ""
 	}
-	index, err := strconv.Atoi(value)
-	return index, true, err == nil && index >= 0 && strconv.Itoa(index) == value
+	for _, digit := range value {
+		if digit < '0' || digit > '9' {
+			return ""
+		}
+	}
+	if index := strings.TrimLeft(value, "0"); index != "" {
+		return index
+	}
+	return "0"
 }
 
 func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
@@ -370,8 +375,9 @@ func checkUniqueReferences(req Requirement, groups []decisionGroup) TestResult {
 func checkDecisionKeys(req Requirement, decisions []cp.PlacementDecision) TestResult {
 	violations := []string{}
 	for _, d := range decisions {
-		if index, _, valid := decisionIndex(d); valid && index > 0 && d.Labels[cp.DecisionKeyLabel] == "" {
-			violations = append(violations, fmt.Sprintf("%s: decision-index %d has no decision-key", sliceName(d), index))
+		index := decimalIndex(d.Labels[cp.DecisionIndexLabel])
+		if index != "" && index != "0" && d.Labels[cp.DecisionKeyLabel] == "" {
+			violations = append(violations, fmt.Sprintf("%s: decision-index %s has no decision-key", sliceName(d), index))
 		}
 	}
 	if len(violations) > 0 {
@@ -385,17 +391,18 @@ func checkIndexOrdering(req Requirement, groups []decisionGroup) TestResult {
 	ordered := 0
 	for _, g := range groups {
 		issues := []string{}
-		bySlice := map[int][]string{}
+		bySlice := map[string][]string{}
 		uses := false
 		for _, d := range g.slices {
-			index, present, valid := decisionIndex(d)
+			value, present := d.Labels[cp.DecisionIndexLabel]
+			index := decimalIndex(value)
 			uses = uses || present
 			switch {
 			case !present:
 				issues = append(issues, sliceName(d)+" has no decision-index")
-			case !valid:
+			case index == "":
 				issues = append(issues, fmt.Sprintf("%s has decision-index %q, not a non-negative integer",
-					sliceName(d), d.Labels[cp.DecisionIndexLabel]))
+					sliceName(d), value))
 			default:
 				bySlice[index] = append(bySlice[index], sliceName(d))
 			}
@@ -404,14 +411,13 @@ func checkIndexOrdering(req Requirement, groups []decisionGroup) TestResult {
 			continue
 		}
 		ordered++
-		indexes := slices.Sorted(maps.Keys(bySlice))
-		for _, index := range indexes {
+		for _, index := range slices.Sorted(maps.Keys(bySlice)) {
 			if len(bySlice[index]) > 1 {
-				issues = append(issues, fmt.Sprintf("decision-index %d is on %s", index, strings.Join(bySlice[index], ", ")))
+				issues = append(issues, fmt.Sprintf("decision-index %s is on %s", index, strings.Join(bySlice[index], ", ")))
 			}
 		}
-		for want, index := range indexes {
-			if index == want {
+		for want := range len(bySlice) {
+			if _, ok := bySlice[strconv.Itoa(want)]; ok {
 				continue
 			}
 			if want == 0 {
@@ -460,27 +466,38 @@ func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
 
 func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 	mismatched := []string{}
-	compared := 0
 	for _, g := range groups {
 		base := ""
+		nameByIndex := map[string]string{}
 		for _, d := range g.slices {
-			index, _, valid := decisionIndex(d)
-			if !valid {
+			prefix, suffix := splitSliceName(d.Name)
+			label, labeled := d.Labels[cp.DecisionIndexLabel]
+			if suffix == "" || base != "" && prefix != base || labeled && suffix != decimalIndex(label) {
+				name := sliceName(d)
+				if labeled {
+					name += " (decision-index " + label + ")"
+				}
+				mismatched = append(mismatched, name)
 				continue
 			}
-			compared++
-			cut := strings.LastIndex(d.Name, "-")
-			if cut < 0 || d.Name[cut+1:] != strconv.Itoa(index) || base != "" && d.Name[:cut] != base {
-				mismatched = append(mismatched, fmt.Sprintf("%s (decision-index %d)", sliceName(d), index))
-				continue
+			base = prefix
+			if first, found := nameByIndex[suffix]; found {
+				mismatched = append(mismatched, fmt.Sprintf("%s and %s both name index %s", first, sliceName(d), suffix))
+			} else {
+				nameByIndex[suffix] = sliceName(d)
 			}
-			base = d.Name[:cut]
 		}
 	}
-	if compared == 0 {
-		return outcome(req, Skipped, "No decision uses decision-index")
+	return unmet(req, "Inconsistent slice name: ", mismatched)
+}
+
+// splitSliceName returns the base and decimal index in <base>-<slice-index>.
+func splitSliceName(name string) (base, index string) {
+	cut := strings.LastIndexByte(name, '-')
+	if cut <= 0 {
+		return "", ""
 	}
-	return unmet(req, "Not named <base>-<decision-index>: ", mismatched)
+	return name[:cut], decimalIndex(name[cut+1:])
 }
 
 func checkSchedulerNames(req Requirement, decisions []cp.PlacementDecision) TestResult {
