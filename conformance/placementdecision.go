@@ -286,7 +286,7 @@ func decisionIndex(d cp.PlacementDecision) (index int, present, valid bool) {
 }
 
 func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
-	if req.Scope == ScopeAPI {
+	if req.ID == CheckPlacementDecisionAPIAvailability || req.ID == CheckPlacementDecisionNamespaced {
 		return checkAPI(req, s.discovered, placementDecisionResource, s.listError)
 	}
 	if s.listError != nil {
@@ -308,19 +308,20 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 		return checkPlacementKeys(req, s.groups)
 	case CheckSliceNameMatchesIndex:
 		return checkSliceNames(req, s.groups)
+	case CheckSchedulerNamePresence:
+		return checkSchedulerNames(req, s.decisions)
+	case CheckDecisionReasonPresence:
+		return checkDecisionReasons(req, s.decisions)
 	}
-	return checkReported(req, s.decisions)
+	return outcome(req, Unknown, "No check implemented for "+req.ID)
 }
 
 func checkReferences(req Requirement, s decisionSnapshot) TestResult {
 	missing := []string{}
-	unlisted := map[string]error{}
 	for _, d := range s.decisions {
 		for _, e := range d.Decisions {
 			ref := profileRef(d, e)
-			if err, ok := s.profileErrors[ref.Namespace]; ok {
-				unlisted[ref.Namespace] = err
-			} else if !s.profiles[ref] {
+			if _, unlisted := s.profileErrors[ref.Namespace]; !unlisted && !s.profiles[ref] {
 				missing = append(missing, sliceName(d)+" references "+ref.String())
 			}
 		}
@@ -329,10 +330,10 @@ func checkReferences(req Requirement, s decisionSnapshot) TestResult {
 		slices.Sort(missing)
 		return outcome(req, Failed, "No such ClusterProfile: "+strings.Join(slices.Compact(missing), ", "))
 	}
-	if len(unlisted) > 0 {
+	if len(s.profileErrors) > 0 {
 		reasons := []string{}
-		for _, namespace := range slices.Sorted(maps.Keys(unlisted)) {
-			reasons = append(reasons, namespace+": "+unlisted[namespace].Error())
+		for _, namespace := range slices.Sorted(maps.Keys(s.profileErrors)) {
+			reasons = append(reasons, namespace+": "+s.profileErrors[namespace].Error())
 		}
 		return outcome(req, Unknown, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
 	}
@@ -482,19 +483,27 @@ func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 	return unmet(req, "Not named <base>-<decision-index>: ", mismatched)
 }
 
-func checkReported(req Requirement, decisions []cp.PlacementDecision) TestResult {
+func checkSchedulerNames(req Requirement, decisions []cp.PlacementDecision) TestResult {
 	missing := []string{}
 	for _, d := range decisions {
-		switch req.ID {
-		case CheckSchedulerNamePresence:
-			if d.SchedulerName == "" {
-				missing = append(missing, sliceName(d))
-			}
-		case CheckDecisionReasonPresence:
-			if slices.ContainsFunc(d.Decisions, func(e cp.ClusterDecision) bool { return e.Reason == "" }) {
-				missing = append(missing, sliceName(d))
-			}
+		if d.SchedulerName == "" {
+			missing = append(missing, sliceName(d))
 		}
+	}
+	return unmet(req, "Not reported on: ", missing)
+}
+
+func checkDecisionReasons(req Requirement, decisions []cp.PlacementDecision) TestResult {
+	missing := []string{}
+	entries := 0
+	for _, d := range decisions {
+		entries += len(d.Decisions)
+		if slices.ContainsFunc(d.Decisions, func(e cp.ClusterDecision) bool { return e.Reason == "" }) {
+			missing = append(missing, sliceName(d))
+		}
+	}
+	if entries == 0 {
+		return outcome(req, Skipped, "No decision entries to verify a reason")
 	}
 	return unmet(req, "Not reported on: ", missing)
 }

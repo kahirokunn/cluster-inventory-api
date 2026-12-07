@@ -147,6 +147,20 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	}
 }
 
+func TestUnitUnimplementedPlacementDecisionCheck(t *testing.T) {
+	o, _, _ := decisionOptions(t, decisionSlice(0, "a"))
+	check, err := observePlacementDecisions(context.Background(), o, &ConformanceReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{ScopeDecision, ScopeAPI} {
+		req := Requirement{ID: "UnimplementedCheck", Scope: scope}
+		if result := check(req); result.Outcome != Unknown {
+			t.Errorf("unimplemented %s check returned %s", scope, result.Outcome)
+		}
+	}
+}
+
 func TestUnitPlacementDecisionSetup(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -370,6 +384,16 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			decisions: []runtime.Object{sampleDecision("d", "")},
 			change:    func(o *Options, c *cpfake.Clientset) { o.SchedulerName = "" },
 			id:        CheckSchedulerNamePresence, out: NotSupported, message: testSampleSlice,
+		},
+		{
+			name:      "no decision entries to verify a reason",
+			decisions: []runtime.Object{decisionSlice(0)},
+			id:        CheckDecisionReasonPresence, out: Skipped, message: "No decision entries",
+		},
+		{
+			name:      "reason observed alongside an empty slice",
+			decisions: []runtime.Object{decisionSlice(0), decisionSlice(1, "b")},
+			id:        CheckDecisionReasonPresence, out: Passed,
 		},
 		{
 			name:      "decision without a reason",

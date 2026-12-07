@@ -192,7 +192,7 @@ PlacementDecision features:
 | `OrderedDecisionSlices` | Within a decision that uses `decision-index`, every slice has one and the values run 0, 1, 2, ... without gaps or duplicates |
 | `WorkloadScopedDecisions` | Every slice carries a non-empty `placement-key`, the same on all slices of a decision |
 | `SchedulerName` | Every slice reports `schedulerName` |
-| `DecisionReason` | Every decision entry reports a `reason` |
+| `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
 | `DeterministicSliceNames` | Slices that carry `decision-index` are named `<base>-<decision-index>`, with one base per decision |
 
 `OrderedDecisionSlices` is a SHOULD in the KEP, so a broken ordering is reported as
