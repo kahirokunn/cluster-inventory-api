@@ -92,7 +92,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckPlacementKeyPresence,
-		Description: "Slices carry one non-empty placement-key per decision",
+		Description: "Each decision using placement-key carries one non-empty value on all its slices",
 		Level:       LevelMay,
 		Feature:     WorkloadScopedDecisions,
 		Scope:       ScopeDecision,
@@ -570,7 +570,15 @@ func checkRevisionIndexes(g decisionGroup, observedPrefix int) (uses bool, probl
 
 func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
 	missing, mixed := []string{}, []string{}
+	observed := false
 	for _, g := range groups {
+		if !slices.ContainsFunc(g.slices, func(d cp.PlacementDecision) bool {
+			_, present := d.Labels[cp.PlacementKeyLabel]
+			return present
+		}) {
+			continue
+		}
+		observed = true
 		values := map[string]bool{}
 		for _, d := range g.slices {
 			if key := d.Labels[cp.PlacementKeyLabel]; key != "" {
@@ -586,6 +594,9 @@ func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
 	}
 	if len(mixed) > 0 {
 		return outcome(req, Failed, strings.Join(mixed, "; "))
+	}
+	if !observed {
+		return outcome(req, NotSupported, "No decision uses placement-key")
 	}
 	return unmet(req, "Not reported on: ", missing)
 }

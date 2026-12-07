@@ -202,7 +202,7 @@ PlacementDecision features:
 | Feature | What the suite checks |
 | --- | --- |
 | `OrderedDecisionSlices` | At least one revision contains multiple indexed slices. In a revision using `decision-index`, every slice has one and the values run 0, 1, 2, ... without gaps or duplicates. |
-| `WorkloadScopedDecisions` | Every slice carries a non-empty `placement-key`, the same on all slices of a decision |
+| `WorkloadScopedDecisions` | At least one decision uses `placement-key`. Within each decision using it, every slice carries the same non-empty value. Independent decisions can omit the label. |
 | `SchedulerName` | Every slice reports `schedulerName` |
 | `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
 | `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. |

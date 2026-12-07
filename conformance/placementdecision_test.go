@@ -325,6 +325,35 @@ func TestUnitDecisionChecksUseClaimedNamesAndKeys(t *testing.T) {
 	}
 }
 
+func TestUnitWorkloadScopedDecisionsCanCoexistWithReusableDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		secondKey  string
+		emptyLabel bool
+		outcome    Outcome
+		result     Result
+	}{
+		{"reusable", false, Passed, Success},
+		{"app", false, NotSupported, Failure},
+		{"empty-label", true, NotSupported, Failure},
+	} {
+		t.Run(tc.secondKey, func(t *testing.T) {
+			workload, other := decisionSlice(0, "a"), decisionSlice(1, "b")
+			other.Labels[cp.DecisionKeyLabel] = tc.secondKey
+			delete(other.Labels, cp.PlacementKeyLabel)
+			if tc.emptyLabel {
+				other.Labels[cp.PlacementKeyLabel] = ""
+			}
+			delete(other.Labels, cp.DecisionIndexLabel)
+			o, _, _ := decisionOptions(t, workload, other)
+			o.SupportedFeatures = []string{WorkloadScopedDecisions}
+			r, _ := Run(context.Background(), o)
+			if got := findResult(t, r, CheckPlacementKeyPresence); got.Outcome != tc.outcome || r.Result != tc.result {
+				t.Fatalf("placement key=%+v, result=%s", got, r.Result)
+			}
+		})
+	}
+}
+
 func TestUnitSliceCanConnectTwoDecisionGroups(t *testing.T) {
 	first, second, link := decisionSlice(0, "a"), decisionSlice(0, "a"), decisionSlice(1, "b")
 	first.Name, second.Name, link.Name = "alpha-0", "beta-0", "beta-1"
@@ -635,7 +664,7 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		{
 			name:      "no placement-key",
 			decisions: []runtime.Object{sampleDecision("d", testScheduler)},
-			id:        CheckPlacementKeyPresence, out: NotSupported, message: testSampleSlice,
+			id:        CheckPlacementKeyPresence, out: NotSupported, message: "No decision uses placement-key",
 		},
 		{
 			name:      "no schedulerName",
