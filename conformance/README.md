@@ -347,6 +347,8 @@ observation. An invalid kubeconfig or context, missing or invalid namespace
 name, negative expected count, invalid shared option, conflicting output
 path or filter that matches no checks leaves existing files untouched.
 An excluded profile needs no namespace.
+The PlacementDecision profile only lists referenced ClusterProfiles when
+the reference resolution check runs.
 
 `RegisterFlags` configures an independent `flag.FlagSet`. The `TestConformance`
 entry point uses observer flags registered on `flag.CommandLine` at import time.

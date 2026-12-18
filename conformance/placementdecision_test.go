@@ -759,7 +759,7 @@ func TestUnitSliceNamesIdentifyDistinctPositions(t *testing.T) {
 
 func TestUnitUnimplementedPlacementDecisionCheck(t *testing.T) {
 	o, _, _ := decisionOptions(t, decisionSlice(0, "a"))
-	check, err := observePlacementDecisions(context.Background(), o, &ConformanceReport{})
+	check, err := observePlacementDecisions(context.Background(), o, &ConformanceReport{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

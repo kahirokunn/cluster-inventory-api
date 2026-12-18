@@ -444,7 +444,7 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 	if err = ctx.Err(); err != nil {
 		return failSetup(err)
 	}
-	check, err := p.observe(ctx, o, &report)
+	check, err := p.observe(ctx, o, &report, p.checks)
 	if err != nil {
 		return failSetup(err)
 	}
@@ -481,6 +481,7 @@ func observeClusterProfiles(
 	ctx context.Context,
 	o Options,
 	r *ConformanceReport,
+	checks map[string]bool,
 ) (func(Requirement) TestResult, error) {
 	if err := readNamespace(ctx, o, "inventory", o.Namespace); err != nil {
 		return nil, err
@@ -489,7 +490,7 @@ func observeClusterProfiles(
 	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
 	if s.apiError != nil {
 		s.profileError = s.apiError
-	} else {
+	} else if len(checks) != 1 || !checks[CheckNamespaced] {
 		var list *cp.ClusterProfileList
 		list, s.profileError = o.ClusterInventory.ApisV1alpha2().ClusterProfiles(o.Namespace).List(ctx, metav1.ListOptions{})
 		if s.profileError == nil {

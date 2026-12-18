@@ -203,6 +203,7 @@ func observePlacementDecisions(
 	ctx context.Context,
 	o Options,
 	r *ConformanceReport,
+	checks map[string]bool,
 ) (func(Requirement) TestResult, error) {
 	if err := readNamespace(ctx, o, "decision", o.DecisionNamespace); err != nil {
 		return nil, err
@@ -210,7 +211,7 @@ func observePlacementDecisions(
 	s := decisionSnapshot{schedulerName: o.SchedulerName}
 	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
 	s.listError = s.apiError
-	if s.apiError == nil {
+	if s.apiError == nil && (len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]) {
 		var list *cp.PlacementDecisionList
 		list, s.listError = o.ClusterInventory.ApisV1alpha2().PlacementDecisions(o.DecisionNamespace).List(
 			ctx,
@@ -224,7 +225,9 @@ func observePlacementDecisions(
 			s.groups = groupDecisions(s.decisions)
 		}
 	}
-	s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
+	if checks[CheckReferenceResolution] {
+		s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
+	}
 	for _, d := range s.decisions {
 		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
 	}

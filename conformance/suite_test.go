@@ -566,6 +566,27 @@ func TestUnitRunAllRejectsInvalidConnectionBeforeObservation(t *testing.T) {
 	}
 }
 
+func TestUnitFilteredChecksSkipUnneededLists(t *testing.T) {
+	for _, tc := range []struct {
+		api, check string
+		lists      int
+	}{
+		{ClusterProfileAPI, CheckNamespaced, 0},
+		{PlacementDecisionAPI, CheckPlacementDecisionNamespaced, 0},
+		{PlacementDecisionAPI, CheckDecisionKeyCorrelation, 1},
+		{PlacementDecisionAPI, CheckReferenceResolution, 2},
+	} {
+		t.Run(tc.check, func(t *testing.T) {
+			o, _, c := decisionOptions(t, sampleDecision("d", testScheduler))
+			o.RunMode, o.APIs, o.TestFilter = Development, []string{tc.api}, tc.check
+			r, _ := Run(context.Background(), o)
+			if r.Result != Partial || findResult(t, r, tc.check).Outcome != Passed || len(c.Actions()) != tc.lists {
+				t.Fatalf("result=%s, got %d requests, want %d", r.Result, len(c.Actions()), tc.lists)
+			}
+		})
+	}
+}
+
 func TestUnitRunAllFiltersAcrossProfiles(t *testing.T) {
 	o, _, c := decisionOptions(t, sampleDecision("d", testScheduler))
 	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
