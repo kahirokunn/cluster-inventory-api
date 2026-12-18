@@ -88,9 +88,11 @@ that slice fails the check. If key `job` has indexes 0 and 2 and the observer
 cannot identify slice 1 with that key, the check is skipped. This gives an
 otherwise passing report a partial result even when ordering is unclaimed.
 
-Slice names never change a required check. Claiming `DeterministicSliceNames` only
-turns on the naming check, which groups slices by key or by a shared name base within
-one revision and compares their names.
+Only `DeterministicSliceNames` groups slices by name as well as by key. Within
+one revision, a consumer grouping by name would combine `job-0` and `job-1`
+even if their `decision-key` values were `east` and `west`. The naming check
+reports this conflict as `not-supported`. It affects the overall result only
+when the scheduler claims the feature.
 
 #### Out of scope for PlacementDecision
 

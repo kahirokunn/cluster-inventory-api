@@ -121,7 +121,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckSliceNameMatchesIndex,
-		Description: "Slice names share a base and identify distinct numeric indexes matching decision-index when set",
+		Description: "Each decision has a unique name base and distinct numeric suffixes matching decision-index when set",
 		Level:       LevelInformative,
 		Feature:     DeterministicSliceNames,
 		Scope:       ScopeDecision,
@@ -163,7 +163,7 @@ var placementDecisionProducer = profile{
 	observe:         observePlacementDecisions,
 }
 
-// Slices belong to one revision and correlate by key or by a claimed name base.
+// Slices belong to one revision and correlate by key or, for the naming check, by name base.
 type decisionGroup struct {
 	key      string // common decision-key, empty when absent or conflicting
 	revision string
@@ -352,7 +352,7 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	case CheckReferenceUniqueness:
 		return checkUniqueReferences(req, s.groups)
 	case CheckDecisionKeyCorrelation:
-		return checkDecisionKeys(req, s)
+		return checkDecisionKeys(req, s.decisions)
 	case CheckDecisionIndexOrdering:
 		return checkIndexOrdering(req, s.groups)
 	case CheckPlacementKeyPresence:
@@ -415,21 +415,12 @@ func checkUniqueReferences(req Requirement, groups []decisionGroup) TestResult {
 	return outcome(req, Passed, "")
 }
 
-func checkDecisionKeys(req Requirement, s decisionSnapshot) TestResult {
+func checkDecisionKeys(req Requirement, decisions []cp.PlacementDecision) TestResult {
 	var violations []string
-	for _, g := range s.groups {
-		if len(g.slices) > 1 && g.key == "" {
-			var labels []string
-			for _, d := range g.slices {
-				labels = append(labels, fmt.Sprintf("%s (decision-key %q)", sliceName(d), d.Labels[cp.DecisionKeyLabel]))
-			}
-			violations = append(violations, "Slices must share a non-empty decision-key: "+strings.Join(labels, ", "))
-		}
-	}
 	byKey := map[string][]*cp.PlacementDecision{}
-	for i, d := range s.decisions {
+	for i, d := range decisions {
 		if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
-			byKey[key] = append(byKey[key], &s.decisions[i])
+			byKey[key] = append(byKey[key], &decisions[i])
 		} else if index := decimalIndex(d.Labels[cp.DecisionIndexLabel]); index != "" && index != "0" {
 			violations = append(violations, fmt.Sprintf("%s: decision-index %s has no decision-key", sliceName(d), index))
 		}
@@ -606,6 +597,7 @@ func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 	mismatched := []string{}
 	for _, g := range groups {
 		base := ""
+		decisionKeys := map[string]bool{}
 		nameByIndex := map[string]string{}
 		for _, d := range g.slices {
 			prefix, suffix := splitSliceName(d.Name)
@@ -622,11 +614,18 @@ func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 				continue
 			}
 			base = prefix
+			if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
+				decisionKeys[key] = true
+			}
 			if first, found := nameByIndex[suffix]; found {
 				mismatched = append(mismatched, fmt.Sprintf("%s and %s both name index %s", first, sliceName(d), suffix))
 			} else {
 				nameByIndex[suffix] = sliceName(d)
 			}
+		}
+		if len(decisionKeys) > 1 {
+			mismatched = append(mismatched, fmt.Sprintf("base %q is shared by decision-keys %s",
+				base, strings.Join(slices.Sorted(maps.Keys(decisionKeys)), ", ")))
 		}
 	}
 	return unmet(req, "Inconsistent slice name: ", mismatched)

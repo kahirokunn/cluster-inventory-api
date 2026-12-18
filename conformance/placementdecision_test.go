@@ -381,6 +381,40 @@ func TestUnitSharedNameBaseDoesNotConnectDecisions(t *testing.T) {
 	}
 }
 
+func TestUnitSliceNameBaseSharedByDifferentDecisionKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		secondRevision string
+		claimNames     bool
+		names          Outcome
+		result         Result
+	}{
+		{"claimed", "old", true, NotSupported, Failure},
+		{"unclaimed", "old", false, NotSupported, Success},
+		{"different revisions", "new", true, Passed, Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := decisionSlice(0, "a"), decisionSlice(1, "a")
+			first.Labels = map[string]string{cp.DecisionKeyLabel: "east", decisionRevisionLabel: "old"}
+			second.Labels = map[string]string{cp.DecisionKeyLabel: "west", decisionRevisionLabel: tc.secondRevision}
+			o, _, _ := decisionOptions(t, first, second)
+			if tc.claimNames {
+				o.SupportedFeatures = []string{DeterministicSliceNames}
+			}
+			r, err := Run(context.Background(), o)
+			for _, id := range []string{CheckDecisionKeyCorrelation, CheckReferenceUniqueness} {
+				if got := findResult(t, r, id); got.Outcome != Passed {
+					t.Errorf("independent decisions failed %s: %+v", id, got)
+				}
+			}
+			names := findResult(t, r, CheckSliceNameMatchesIndex)
+			if names.Outcome != tc.names || r.Result != tc.result || (err == nil) != (tc.result == Success) {
+				t.Fatalf("name check=%+v, result=%s, err=%v", names, r.Result, err)
+			}
+		})
+	}
+}
+
 func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
 	for _, labeled := range []bool{false, true} {
 		t.Run("index-label="+strconv.FormatBool(labeled), func(t *testing.T) {
