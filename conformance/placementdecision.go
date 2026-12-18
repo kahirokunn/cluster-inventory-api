@@ -595,6 +595,7 @@ func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
 
 func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 	mismatched := []string{}
+	checkedAny := false
 	for _, g := range groups {
 		base := ""
 		decisionKeys := map[string]bool{}
@@ -605,6 +606,7 @@ func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 			if len(g.slices) == 1 && !labeled && suffix == "" {
 				continue // a decision of one slice has no slice number to carry in its name
 			}
+			checkedAny = true
 			if suffix == "" || base != "" && prefix != base || labeled && suffix != decimalIndex(label) {
 				name := sliceName(d)
 				if labeled {
@@ -627,6 +629,9 @@ func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 			mismatched = append(mismatched, fmt.Sprintf("base %q is shared by decision-keys %s",
 				base, strings.Join(slices.Sorted(maps.Keys(decisionKeys)), ", ")))
 		}
+	}
+	if !checkedAny {
+		return outcome(req, Skipped, "Only unindexed single-slice decisions with plain names were observed")
 	}
 	return unmet(req, "Inconsistent slice name: ", mismatched)
 }

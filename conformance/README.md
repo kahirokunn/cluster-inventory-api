@@ -206,7 +206,12 @@ PlacementDecision features:
 | `WorkloadScopedDecisions` | At least one decision uses `placement-key`. Within each decision using it, every slice carries the same non-empty value. Independent decisions can omit the label. |
 | `SchedulerName` | Every slice reports `schedulerName` |
 | `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
-| `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. A decision of one slice with no index label is not checked. |
+| `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. |
+
+The naming check ignores a single-slice decision such as `app-last` when it has
+neither a numeric suffix nor a `decision-index` label. If that leaves no names
+to verify, the check is skipped. An otherwise passing run is then `partial`
+when the scheduler claims `DeterministicSliceNames`.
 
 Ordering deviations affect the overall result when the scheduler claims
 `OrderedDecisionSlices`. A single slice at index 0 leaves ordering unverified.
