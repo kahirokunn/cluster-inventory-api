@@ -163,9 +163,9 @@ var placementDecisionProducer = profile{
 	observe:         observePlacementDecisions,
 }
 
-// Slices belong to one revision and correlate by key or, for the naming check, by name base.
+// A decision group contains one key and revision, or a single unkeyed slice.
 type decisionGroup struct {
-	key      string // common decision-key, empty when absent or conflicting
+	key      string // common decision-key, empty when absent
 	revision string
 	slices   []cp.PlacementDecision
 }
@@ -193,7 +193,6 @@ type decisionSnapshot struct {
 	indexPrefixes map[string]int
 	// A consumer grouping by name can see the same base outside the selected decisions.
 	namespaceDecisions []cp.PlacementDecision
-	namedGroups        []decisionGroup
 	listError          error
 	// profiles are the ClusterProfiles in every namespace a reference points to.
 	profiles      map[types.NamespacedName]bool
@@ -222,8 +221,7 @@ func observePlacementDecisions(
 			s.namespaceDecisions = list.Items
 			s.decisions, s.unattributed = selectSchedulerSlices(list.Items, o.SchedulerName)
 			s.indexPrefixes = s.observedIndexPrefixes()
-			s.groups = groupDecisions(s.decisions, false)
-			s.namedGroups = groupDecisions(s.decisions, true)
+			s.groups = groupDecisions(s.decisions)
 		}
 	}
 	s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
@@ -266,53 +264,21 @@ func selectSchedulerSlices(
 	return selected, unattributed
 }
 
-func groupDecisions(decisions []cp.PlacementDecision, byName bool) []decisionGroup {
-	// A slice can connect two previously separate groups through its key and, with byName, its name.
-	// Keep a representative slice for each group until all connections are known.
-	parent := make([]int, len(decisions))
-	root := func(i int) int {
-		for parent[i] != i {
-			parent[i] = parent[parent[i]]
-			i = parent[i]
-		}
-		return i
-	}
-	type identity struct{ value, revision string }
-	keys, bases := map[identity]int{}, map[identity]int{}
-	connect := func(i int, seen map[identity]int, value, revision string) {
-		id := identity{value, revision}
-		if first, ok := seen[id]; ok {
-			parent[root(i)] = root(first)
-		} else {
-			seen[id] = i
-		}
-	}
-	for i, d := range decisions {
-		parent[i] = i
-		revision := d.Labels[decisionRevisionLabel]
-		if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
-			connect(i, keys, key, revision)
-		}
-		if byName {
-			if base, index := splitSliceName(d.Name); index != "" {
-				connect(i, bases, base, revision)
+func groupDecisions(decisions []cp.PlacementDecision) []decisionGroup {
+	var groups []decisionGroup
+	byKey := map[sliceGroupID]int{}
+	for _, d := range decisions {
+		key, revision := d.Labels[cp.DecisionKeyLabel], d.Labels[decisionRevisionLabel]
+		id := sliceGroupID{key, revision}
+		i, found := byKey[id]
+		if !found {
+			i = len(groups)
+			groups = append(groups, decisionGroup{key: key, revision: revision})
+			if key != "" {
+				byKey[id] = i
 			}
 		}
-	}
-	var groups []decisionGroup
-	byRoot := map[int]int{}
-	for i, d := range decisions {
-		r := root(i)
-		g, ok := byRoot[r]
-		key := d.Labels[cp.DecisionKeyLabel]
-		if !ok {
-			g = len(groups)
-			byRoot[r] = g
-			groups = append(groups, decisionGroup{key: key, revision: d.Labels[decisionRevisionLabel]})
-		} else if groups[g].key != key {
-			groups[g].key = ""
-		}
-		groups[g].slices = append(groups[g].slices, d)
+		groups[i].slices = append(groups[i].slices, d)
 	}
 	return groups
 }
@@ -403,7 +369,7 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	case CheckPlacementKeyPresence:
 		return checkPlacementKeys(req, s.groups)
 	case CheckSliceNameMatchesIndex:
-		return checkSliceNames(req, s.namedGroups)
+		return checkSliceNames(req, s)
 	case CheckSchedulerNamePresence:
 		return checkSchedulerNames(req, s.decisions, s.schedulerName)
 	case CheckDecisionReasonPresence:
@@ -664,13 +630,12 @@ func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
 	return unmet(req, "Not reported on: ", missing)
 }
 
-func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
-	mismatched := []string{}
+func checkSliceNames(req Requirement, s decisionSnapshot) TestResult {
+	var mismatched, unverified []string
 	checkedAny := false
-	for _, g := range groups {
-		base := ""
-		decisionKeys := map[string]bool{}
-		nameByIndex := map[string]string{}
+	bases := map[sliceGroupID][]cp.PlacementDecision{}
+	for _, g := range s.groups {
+		var base, firstName string
 		for _, d := range g.slices {
 			prefix, suffix := splitSliceName(d.Name)
 			label, labeled := d.Labels[cp.DecisionIndexLabel]
@@ -678,33 +643,96 @@ func checkSliceNames(req Requirement, groups []decisionGroup) TestResult {
 				continue // a decision of one slice has no slice number to carry in its name
 			}
 			checkedAny = true
-			if suffix == "" || base != "" && prefix != base || labeled && suffix != decimalIndex(label) {
+			if suffix == "" || labeled && suffix != decimalIndex(label) {
 				name := sliceName(d)
 				if labeled {
 					name += " (decision-index " + label + ")"
 				}
 				mismatched = append(mismatched, name)
+			}
+			if suffix == "" {
 				continue
 			}
-			base = prefix
-			if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
-				decisionKeys[key] = true
-			}
-			if first, found := nameByIndex[suffix]; found {
-				mismatched = append(mismatched, fmt.Sprintf("%s and %s both name index %s", first, sliceName(d), suffix))
-			} else {
-				nameByIndex[suffix] = sliceName(d)
+			bases[sliceGroupID{prefix, g.revision}] = nil
+			if base == "" {
+				base, firstName = prefix, sliceName(d)
+			} else if prefix != base {
+				mismatched = append(mismatched, fmt.Sprintf("%s and %s use different name bases", firstName, sliceName(d)))
 			}
 		}
-		if len(decisionKeys) > 1 {
-			mismatched = append(mismatched, fmt.Sprintf("base %q is shared by decision-keys %s",
-				base, strings.Join(slices.Sorted(maps.Keys(decisionKeys)), ", ")))
+	}
+
+	// A consumer sees all names sharing a selected base and revision.
+	// For example, job-0 and job-00 collide even if one has no key.
+	nameByIndex := map[sliceGroupID]string{}
+	for _, d := range s.namespaceDecisions {
+		prefix, suffix := splitSliceName(d.Name)
+		if suffix == "" {
+			continue
 		}
+		id := sliceGroupID{prefix, d.Labels[decisionRevisionLabel]}
+		if _, selected := bases[id]; !selected {
+			continue
+		}
+		bases[id] = append(bases[id], d)
+		position := sliceGroupID{prefix + "-" + suffix, id.revision}
+		if first, found := nameByIndex[position]; found {
+			mismatched = append(mismatched, fmt.Sprintf("%s and %s both name index %s", first, sliceName(d), suffix))
+		} else {
+			nameByIndex[position] = sliceName(d)
+		}
+	}
+	for id, siblings := range bases {
+		if len(siblings) < 2 {
+			continue
+		}
+		if conflict := nameBaseConflict(siblings, id.value); conflict != "" {
+			mismatched = append(mismatched, conflict)
+			continue
+		}
+		for _, d := range siblings {
+			if d.Labels[cp.DecisionKeyLabel] == "" {
+				unverified = append(unverified, sliceName(d))
+			}
+		}
+	}
+	if len(mismatched) > 0 {
+		return unmet(req, "Inconsistent slice name: ", mismatched)
+	}
+	if len(unverified) > 0 {
+		slices.Sort(unverified)
+		return outcome(req, Skipped, "Missing decision-key on slices sharing a name base: "+strings.Join(unverified, ", "))
 	}
 	if !checkedAny {
 		return outcome(req, Skipped, "Only unindexed single-slice decisions with plain names were observed")
 	}
-	return unmet(req, "Inconsistent slice name: ", mismatched)
+	return outcome(req, Passed, "")
+}
+
+// Without a common decision-key, distinct workload labels can still prove
+// that a consumer grouping by name would combine different decisions.
+func nameBaseConflict(siblings []cp.PlacementDecision, base string) string {
+	for _, label := range []string{cp.DecisionKeyLabel, cp.PlacementKeyLabel} {
+		byValue := map[string][]string{}
+		unkeyed := false
+		for _, d := range siblings {
+			if value := d.Labels[label]; value != "" {
+				byValue[value] = append(byValue[value], sliceName(d))
+				unkeyed = unkeyed || d.Labels[cp.DecisionKeyLabel] == ""
+			}
+		}
+		// A placement mismatch confined to a single decision-key belongs
+		// to the placement check, even if another slice lacks both labels.
+		if len(byValue) < 2 || label == cp.PlacementKeyLabel && !unkeyed {
+			continue
+		}
+		details := make([]string, 0, len(byValue))
+		for _, value := range slices.Sorted(maps.Keys(byValue)) {
+			details = append(details, fmt.Sprintf("%q (%s)", value, strings.Join(byValue[value], ", ")))
+		}
+		return fmt.Sprintf("base %q is shared by different %s values: %s", base, label, strings.Join(details, ", "))
+	}
+	return ""
 }
 
 // splitSliceName returns the base and decimal index in <base>-<slice-index>.

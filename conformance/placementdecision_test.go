@@ -410,8 +410,7 @@ func TestUnitDecisionKeyCorrelation(t *testing.T) {
 
 func TestUnitPlacementDecisionRevisions(t *testing.T) {
 	makeSlice := func(revision string, index int) *cp.PlacementDecision {
-		d := decisionSlice(index, "a")
-		d.Name = revision + "-" + strconv.Itoa(index)
+		d := namedDecisionSlice(revision+"-"+strconv.Itoa(index), index, "a")
 		d.Labels[decisionRevisionLabel] = revision
 		return d
 	}
@@ -533,8 +532,8 @@ func TestUnitWorkloadScopedDecisionsCanCoexistWithReusableDecisions(t *testing.T
 }
 
 func TestUnitSharedNameBaseDoesNotConnectDecisions(t *testing.T) {
-	first, second, link := decisionSlice(0, "a"), decisionSlice(0, "a"), decisionSlice(1, "b")
-	first.Name, second.Name, link.Name = "alpha-0", "beta-0", "beta-1"
+	first := namedDecisionSlice("alpha-0", 0, "a")
+	second, link := namedDecisionSlice("beta-0", 0, "a"), namedDecisionSlice("beta-1", 1, "b")
 	second.Labels[cp.DecisionKeyLabel] = "other"
 	o, _, _ := decisionOptions(t, first, second, link)
 	o.SupportedFeatures = []string{DeterministicSliceNames}
@@ -542,10 +541,11 @@ func TestUnitSharedNameBaseDoesNotConnectDecisions(t *testing.T) {
 	if got := findResult(t, r, CheckReferenceUniqueness); got.Outcome != Passed {
 		t.Fatalf("a shared name base joined two decisions for the uniqueness check: %+v", got)
 	}
-	// The naming check does follow names, so it sees beta-0 and beta-1 next to alpha-0.
+	// The naming check sees two bases for one decision and two keys for the beta base.
 	if got := findResult(t, r, CheckSliceNameMatchesIndex); got.Outcome != NotSupported ||
-		!strings.Contains(got.Message, "beta-0") {
-		t.Fatalf("naming check did not compare the connected slices: %+v", got)
+		!strings.Contains(got.Message, "alpha-0") || !strings.Contains(got.Message, "beta-0") ||
+		!strings.Contains(got.Message, `base "beta" is shared`) || strings.Contains(got.Message, `base "alpha" is shared`) {
+		t.Fatalf("naming check misidentified the shared base: %+v", got)
 	}
 }
 
@@ -583,6 +583,111 @@ func TestUnitSliceNameBaseSharedByDifferentDecisionKeys(t *testing.T) {
 	}
 }
 
+func TestUnitSchedulerFilterPreservesNameConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, scheduler string
+		want                 Outcome
+	}{
+		{"different scheduler", "other", testOther, NotSupported},
+		{"unknown owner", "", "", Skipped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected, sibling := decisionSlice(0, "a"), decisionSlice(1, "missing")
+			sibling.SchedulerName = tc.scheduler
+			sibling.Labels[cp.DecisionKeyLabel] = tc.key
+			sibling.Labels[cp.DecisionIndexLabel] = "7" // outside the selection, only the shared base matters
+			unrelated := namedDecisionSlice("unrelated-0", 1, "missing")
+			unrelated.Labels[cp.DecisionKeyLabel] = "unrelated"
+			unrelated.SchedulerName = testOther
+			o, _, _ := decisionOptions(t, selected, sibling, unrelated)
+			o.SupportedFeatures = []string{DeterministicSliceNames}
+			r, _ := Run(context.Background(), o)
+			if got := findResult(t, r, CheckSliceNameMatchesIndex); got.Outcome != tc.want ||
+				strings.Contains(got.Message, unrelated.Name) || strings.Contains(got.Message, "decision-index 7") {
+				t.Errorf("name check=%+v, want %s", got, tc.want)
+			}
+			if got := findResult(t, r, CheckReferenceResolution); got.Outcome != Passed ||
+				len(r.Environment.ObservedDecisions) != 1 {
+				t.Fatalf("name grouping changed the selected references: %+v", got)
+			}
+		})
+	}
+}
+
+func TestUnitSchedulerFilterDetectsAliasedNamesAndListsConflictingKeys(t *testing.T) {
+	first := decisionSlice(0, "a")
+	alias := sampleDecision("app-00", "")
+	o, _, _ := decisionOptions(t, first, alias)
+	o.SupportedFeatures = []string{DeterministicSliceNames}
+	r, _ := Run(context.Background(), o)
+	if got := findResult(t, r, CheckSliceNameMatchesIndex); got.Outcome != NotSupported ||
+		!strings.Contains(got.Message, "both name index 0") || r.Result != Failure {
+		t.Errorf("ambiguous index was not reported: %+v", got)
+	}
+
+	second, third := decisionSlice(1), decisionSlice(2)
+	second.Labels[cp.DecisionKeyLabel], third.Labels[cp.DecisionKeyLabel] = "east", "west"
+	second.SchedulerName, third.SchedulerName = testOther, testOther
+	o, _, _ = decisionOptions(t, first, second, third)
+	r, _ = Run(context.Background(), o)
+	got := findResult(t, r, CheckSliceNameMatchesIndex)
+	for _, value := range []string{"app-0", "app-1", "app-2", "east", "west"} {
+		if !strings.Contains(got.Message, value) {
+			t.Errorf("shared base diagnostic missing %q: %+v", value, got)
+		}
+	}
+}
+
+func TestUnitUnkeyedSliceDoesNotTurnPlacementMismatchIntoNameConflict(t *testing.T) {
+	first, second := decisionSlice(0, "a"), decisionSlice(1, "b")
+	second.Labels[cp.PlacementKeyLabel] = "other"
+	o, _, _ := decisionOptions(t, first, second, sampleDecision("app-2", testScheduler))
+	o.SupportedFeatures = []string{DeterministicSliceNames}
+	r, _ := Run(context.Background(), o)
+	if names := findResult(t, r, CheckSliceNameMatchesIndex); names.Outcome != Skipped || r.Result != Partial {
+		t.Fatalf("a missing key should leave naming unverified: %+v, result=%s", names, r.Result)
+	}
+	if got := findResult(t, r, CheckPlacementKeyPresence); got.Outcome != Failed {
+		t.Fatalf("placement mismatch went undetected: %+v", got)
+	}
+}
+
+func TestUnitNamingWithMissingDecisionKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		firstKey, secondPlacement string
+		want                      Outcome
+		result                    Result
+	}{
+		{"one missing key", "app", "app", Skipped, Partial},
+		{"both missing keys", "", "app", Skipped, Partial},
+		{"separate workloads", "app", "other", NotSupported, Failure},
+		{"unkeyed workloads", "", "other", NotSupported, Failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := decisionSlice(0, "a"), decisionSlice(1, "a")
+			delete(a.Labels, cp.DecisionIndexLabel)
+			delete(b.Labels, cp.DecisionIndexLabel)
+			a.Labels[cp.DecisionKeyLabel] = tc.firstKey
+			delete(b.Labels, cp.DecisionKeyLabel)
+			b.Labels[cp.PlacementKeyLabel] = tc.secondPlacement
+			o, _, _ := decisionOptions(t, a, b)
+			o.SupportedFeatures = []string{DeterministicSliceNames, WorkloadScopedDecisions}
+			r, _ := Run(context.Background(), o)
+			if got := findResult(t, r, CheckSliceNameMatchesIndex); got.Outcome != tc.want || r.Result != tc.result {
+				t.Fatalf("name check=%+v, result=%s", got, r.Result)
+			} else if got.Outcome == Skipped && !strings.Contains(got.Message, "decisions/app-1") {
+				t.Fatalf("missing key not attributed to its slice: %+v", got)
+			}
+			for _, id := range []string{CheckDecisionKeyCorrelation, CheckReferenceUniqueness, CheckPlacementKeyPresence} {
+				if got := findResult(t, r, id); got.Outcome != Passed {
+					t.Errorf("name grouping affected %s: %+v", id, got)
+				}
+			}
+		})
+	}
+}
+
 func TestUnitPlainNamesAloneLeaveSliceNamingUnverified(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -607,8 +712,7 @@ func TestUnitPlainNamesAloneLeaveSliceNamingUnverified(t *testing.T) {
 func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
 	for _, labeled := range []bool{false, true} {
 		t.Run("index-label="+strconv.FormatBool(labeled), func(t *testing.T) {
-			first, second := decisionSlice(0, "a"), decisionSlice(1, "b")
-			first.Name, second.Name = "job-000", "job-001"
+			first, second := namedDecisionSlice("job-000", 0, "a"), namedDecisionSlice("job-001", 1, "b")
 			features := []string{DeterministicSliceNames}
 			if labeled {
 				first.Labels[cp.DecisionIndexLabel] = "00"
@@ -628,8 +732,7 @@ func TestUnitZeroPaddedSliceIndexes(t *testing.T) {
 }
 
 func TestUnitSliceNamesIdentifyDistinctPositions(t *testing.T) {
-	first, alias := decisionSlice(0, "a"), decisionSlice(0, "b")
-	first.Name, alias.Name = "job-0", "job-00"
+	first, alias := namedDecisionSlice("job-0", 0, "a"), namedDecisionSlice("job-00", 0, "b")
 	delete(first.Labels, cp.DecisionIndexLabel)
 	delete(alias.Labels, cp.DecisionIndexLabel)
 	for _, tc := range []struct {
@@ -778,10 +881,6 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 	}
 	labeled := func(d *cp.PlacementDecision, key, value string) *cp.PlacementDecision {
 		d.Labels[key] = value
-		return d
-	}
-	renamed := func(d *cp.PlacementDecision, name string) *cp.PlacementDecision {
-		d.Name = name
 		return d
 	}
 	unindexed := func(d *cp.PlacementDecision) *cp.PlacementDecision {
@@ -950,34 +1049,34 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 		},
 		{
 			name:      "unindexed slice has a different base",
-			decisions: []runtime.Object{decisionSlice(0, "a"), renamed(unindexed(decisionSlice(1, "b")), "other-1")},
+			decisions: []runtime.Object{decisionSlice(0, "a"), unindexed(namedDecisionSlice("other-1", 1, "b"))},
 			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/other-1",
 		},
 		{
 			name:      "a lone slice with a plain name has no slice number to carry",
-			decisions: []runtime.Object{renamed(unindexed(decisionSlice(0, "a")), "app-last")},
+			decisions: []runtime.Object{unindexed(namedDecisionSlice("app-last", 0, "a"))},
 			id:        CheckSliceNameMatchesIndex, out: Skipped,
 		},
 		{
 			name: "a plain name alongside a numbered decision",
-			decisions: []runtime.Object{sampleDecision("plain", testScheduler),
+			decisions: []runtime.Object{sampleDecision("app-canary", testScheduler),
 				decisionSlice(0, "a"), decisionSlice(1, "b")},
 			id: CheckSliceNameMatchesIndex, out: Passed,
 		},
 		{
 			name: "a plain name inside a multi-slice decision",
-			decisions: []runtime.Object{renamed(unindexed(decisionSlice(0, "a")), "app-last"),
+			decisions: []runtime.Object{unindexed(namedDecisionSlice("app-last", 0, "a")),
 				unindexed(decisionSlice(1, "b"))},
 			id: CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/app-last",
 		},
 		{
 			name:      "name does not match decision-index",
-			decisions: []runtime.Object{renamed(decisionSlice(0, "a"), "app-decision-1")},
+			decisions: []runtime.Object{namedDecisionSlice("app-decision-1", 0, "a")},
 			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/app-decision-1 (decision-index 0)",
 		},
 		{
 			name:      "slices with different name bases",
-			decisions: []runtime.Object{decisionSlice(0, "a"), renamed(decisionSlice(1, "b"), "other-1")},
+			decisions: []runtime.Object{decisionSlice(0, "a"), namedDecisionSlice("other-1", 1, "b")},
 			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/other-1",
 		},
 		{
@@ -1012,8 +1111,7 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 // count from 1. A group of more than 100 clusters spans two slices of index 0.
 func TestUnitOCMShapedDecisions(t *testing.T) {
 	ocm := func(name string, profiles ...string) *cp.PlacementDecision {
-		d := decisionSlice(0, profiles...)
-		d.Name = name
+		d := namedDecisionSlice(name, 0, profiles...)
 		d.Decisions[0].Reason = ""
 		return d
 	}

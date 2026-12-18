@@ -120,8 +120,15 @@ otherwise passing report a partial result even when ordering is unclaimed.
 Only `DeterministicSliceNames` groups slices by name as well as by key. Within
 one revision, a consumer grouping by name would combine `job-0` and `job-1`
 even if their `decision-key` values were `east` and `west`. The naming check
-reports this conflict as `not-supported`. It affects the overall result only
-when the scheduler claims the feature.
+reports this conflict as `not-supported` even when only one slice matches
+`--scheduler-name`. Names such as `job-0` and `job-00` also collide even
+when one slice is unkeyed. A consumer of a selected name base sees every
+alias in that revision, including collisions between two unselected slices.
+Only selected slices have their suffixes checked against their own index
+labels. Two slices with different non-empty `placement-key`
+values also conflict if at least one of them lacks a decision key. When a key
+is missing and no conflict can be established, the check is skipped. The naming result
+affects the overall result only when the scheduler claims the feature.
 
 #### Out of scope for PlacementDecision
 
