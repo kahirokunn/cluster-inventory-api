@@ -784,7 +784,7 @@ func TestUnitPlacementDecisionSetup(t *testing.T) {
 		}, CheckPlacementDecisionAPIAvailability, Unknown, "decision-namespace is required"},
 		{"ClusterProfile feature claimed", func(o *Options, k *kubefake.Clientset) {
 			o.SupportedFeatures = []string{Joined}
-		}, CheckPlacementDecisionAPIAvailability, Unknown, `"Joined" is not offered by the selected profiles`},
+		}, CheckPlacementDecisionAPIAvailability, Unknown, `unsupported feature "Joined"`},
 		{"API not served", func(o *Options, k *kubefake.Clientset) {
 			k.Resources[0].APIResources = k.Resources[0].APIResources[:1]
 		}, CheckPlacementDecisionAPIAvailability, Failed, ""},
@@ -798,6 +798,9 @@ func TestUnitPlacementDecisionSetup(t *testing.T) {
 			r, err := Run(context.Background(), o)
 			if err == nil || !strings.Contains(err.Error(), tc.errorContains) || findResult(t, r, tc.id).Outcome != tc.out {
 				t.Fatalf("err=%v check=%+v", err, findResult(t, r, tc.id))
+			}
+			if !slices.Equal(r.Profiles[0].SupportedFeatures, o.SupportedFeatures) {
+				t.Fatal("diagnostic report lost the requested features")
 			}
 		})
 	}

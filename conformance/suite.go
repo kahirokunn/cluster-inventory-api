@@ -30,6 +30,7 @@ import (
 	ginkgotypes "github.com/onsi/ginkgo/v2/types"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
@@ -63,14 +64,21 @@ func defaults(o Options) Options {
 	return o
 }
 
+func validateNamespaceName(name string) error {
+	if problems := validation.IsDNS1123Label(name); len(problems) > 0 {
+		return fmt.Errorf("invalid namespace %q: %s", name, strings.Join(problems, ", "))
+	}
+	return nil
+}
+
 func validateInventory(namespace string, expectedClusters int) error {
-	if namespace == "" {
+	if strings.TrimSpace(namespace) == "" {
 		return errors.New("namespace is required: select an inventory managed by the implementation")
 	}
 	if expectedClusters < 0 {
 		return errors.New("expected-clusters must not be negative")
 	}
-	return nil
+	return validateNamespaceName(namespace)
 }
 
 func validateRunMode(mode string) error {
@@ -107,11 +115,8 @@ func selectProfiles(o Options) ([]profile, error) {
 }
 
 func validateOptions(o Options, selected []profile) error {
-	allowed := []string{}
+	allowed := make([]string, 0, len(selected))
 	for _, p := range selected {
-		if err := p.validateEnvironment(p.environment(o)); err != nil {
-			return err
-		}
 		allowed = append(allowed, p.features...)
 	}
 	if o.Timeout <= 0 {
@@ -121,16 +126,20 @@ func validateOptions(o Options, selected []profile) error {
 		return err
 	}
 	if err := validateFeatures(o.SupportedFeatures, allowed); err != nil {
-		return err
+		names := make([]string, 0, len(selected))
+		for _, p := range selected {
+			names = append(names, p.name)
+		}
+		return fmt.Errorf("selected profiles %s: %w", strings.Join(names, ", "), err)
 	}
 	if err := validateFormats(o.ReportFormats); err != nil {
 		return err
 	}
-	if len(selected) > 1 && !o.ReportPerAPI {
-		return errors.New("each profile has its own report; select one profile or use report-output per-api")
-	}
-	if o.RunMode == Submission && o.TestFilter != "" {
-		return errors.New("submission runs cannot filter checks; select APIs, profiles, and supported features instead")
+	if o.RunMode == Submission {
+		if o.TestFilter != "" {
+			return errors.New("submission runs cannot filter checks; select APIs, profiles, and supported features instead")
+		}
+		return validateMetadata(o.Implementation, o.Suite)
 	}
 	return nil
 }
@@ -139,7 +148,7 @@ func validateFeatures(names, allowed []string) error {
 	seen := map[string]bool{}
 	for _, f := range names {
 		if !slices.Contains(allowed, f) {
-			return fmt.Errorf("supported feature %q is not offered by the selected profiles", f)
+			return fmt.Errorf("unsupported feature %q", f)
 		}
 		if seen[f] {
 			return fmt.Errorf("duplicate supported feature %q", f)
@@ -153,9 +162,7 @@ func validateFeatures(names, allowed []string) error {
 }
 
 func newReport(o Options, p profile) ConformanceReport {
-	supported := slices.DeleteFunc(slices.Clone(o.SupportedFeatures), func(f string) bool {
-		return !slices.Contains(p.features, f)
-	})
+	supported := slices.Clone(o.SupportedFeatures)
 	slices.Sort(supported)
 	return ConformanceReport{
 		APIVersion: ReportAPIVersion, Kind: ReportKind, Date: time.Now().UTC().Format(time.RFC3339Nano), RunMode: o.RunMode,
@@ -259,42 +266,140 @@ func serverResources(ctx context.Context, d discovery.DiscoveryInterface) (*meta
 	})
 }
 
-// Run observes one profile and returns its report; use RunAll to select more
-// than one. It never registers clusters, writes resources, modifies Options,
-// or retries until an implementation appears conformant.
+// Run observes one profile. On invalid selection or shared options it
+// returns check diagnostics without a writable profile name or API.
+// Use RunAll to select multiple profiles.
+// Run never registers clusters, writes resources, modifies Options, or retries.
 func Run(ctx context.Context, options Options) (ConformanceReport, error) {
-	if selected, err := selectProfiles(options); err == nil && len(selected) > 1 {
-		return ConformanceReport{}, errors.New("more than one profile is selected; use RunAll")
+	o := defaults(options)
+	selected, err := selectProfiles(o)
+	if len(selected) > 1 {
+		err = errors.New("more than one profile is selected; use RunAll")
 	}
-	reports, err := RunAll(ctx, options)
-	return reports[0], err
+	if err == nil {
+		var runs []profileRun
+		runs, err = selectChecks(o, selected)
+		if err == nil {
+			p := runs[0]
+			if len(p.checks) > 0 {
+				err = p.validateEnvironment(p.environment(o))
+			}
+			return run(ctx, o, p, err)
+		}
+	}
+	// Keep legacy check outcomes without allowing invalid inputs to replace a report.
+	diagnostic := diagnosticProfile(o)
+	if len(selected) == 1 {
+		diagnostic = selected[0]
+	}
+	diagnostic.name, diagnostic.api = "", ""
+	return run(ctx, o, profileRun{profile: diagnostic}, err)
 }
 
-// RunAll observes each selected profile and returns one report per profile.
+// Use the requested catalog if the selectors identify a single known profile,
+// even when the other selector is misspelled. Otherwise keep the legacy catalog.
+func diagnosticProfile(o Options) profile {
+	var matches []profile
+	for _, p := range registry {
+		if slices.Contains(o.APIs, p.api) || slices.Contains(o.Profiles, p.name) {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	return clusterProfileProducer
+}
+
+type profileRun struct {
+	profile
+	checks map[string]bool
+}
+
+func selectChecks(o Options, selected []profile) ([]profileRun, error) {
+	if err := validateOptions(o, selected); err != nil {
+		return nil, err
+	}
+	filter, err := ginkgotypes.ParseLabelFilter(o.TestFilter)
+	if err != nil {
+		return nil, fmt.Errorf("invalid test filter: %w", err)
+	}
+	runs := make([]profileRun, 0, len(selected))
+	for _, p := range selected {
+		checks := map[string]bool{}
+		for _, req := range p.catalog {
+			level := RequiredLabel
+			if req.Optional() {
+				level = OptionalLabel
+			}
+			if filter([]string{req.ID, level, p.api, p.name, req.Feature}) {
+				checks[req.ID] = true
+			}
+		}
+		runs = append(runs, profileRun{profile: p, checks: checks})
+	}
+	return runs, nil
+}
+
+// RunAll returns one report per matching profile. Check the entire selection
+// before observing any profile so input errors cannot replace earlier reports.
 func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 	o := defaults(options)
-	selected, invalid := selectProfiles(o)
-	if invalid != nil {
-		selected = registry[:1]
-	} else {
-		invalid = validateOptions(o, selected)
+	selected, err := selectProfiles(o)
+	if err != nil {
+		return nil, err
 	}
-	reports := make([]ConformanceReport, 0, len(selected))
-	errs := make([]error, 0, len(selected))
-	for _, p := range selected {
-		report, err := run(ctx, o, p, invalid)
+	if len(selected) > 1 && !o.ReportPerAPI {
+		return nil, errors.New("each profile has its own report; select one profile or use report-output per-api")
+	}
+	runs, err := selectChecks(o, selected)
+	if err != nil {
+		return nil, err
+	}
+	runs = slices.DeleteFunc(runs, func(p profileRun) bool { return len(p.checks) == 0 })
+	if len(runs) == 0 {
+		return nil, errors.New("no checks selected")
+	}
+	for _, p := range runs {
+		if err := p.validateEnvironment(p.environment(o)); err != nil {
+			return nil, fmt.Errorf("%s: %w", p.name, err)
+		}
+	}
+	// Resolve the connection once. A bad kubeconfig or context must not
+	// produce writable reports. Preserve diagnostics for a canceled run.
+	if ctx.Err() == nil {
+		o, err = connect(o)
+		if err != nil {
+			return nil, err
+		}
+	}
+	reports := make([]ConformanceReport, 0, len(runs))
+	errs := make([]error, 0, len(runs))
+	for _, p := range runs {
+		opts := o
+		if len(selected) > 1 {
+			opts.SupportedFeatures = slices.DeleteFunc(slices.Clone(o.SupportedFeatures), func(f string) bool {
+				return !slices.Contains(p.features, f)
+			})
+		}
+		report, err := run(ctx, opts, p, nil)
 		reports = append(reports, report)
-		errs = append(errs, err)
+		if err != nil {
+			if len(selected) > 1 {
+				err = fmt.Errorf("%s: %w", p.name, err)
+			}
+			errs = append(errs, err)
+		}
 	}
-	if invalid != nil {
-		return reports, invalid
+	if len(errs) == 1 {
+		return reports, errs[0]
 	}
 	return reports, errors.Join(errs...)
 }
 
 // run observes one profile; invalid is a setup error already found in the options.
-func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceReport, error) {
-	report := newReport(o, p)
+func run(ctx context.Context, o Options, p profileRun, invalid error) (ConformanceReport, error) {
+	report := newReport(o, p.profile)
 	abort := func(err error) (ConformanceReport, error) {
 		report.Errors = append(report.Errors, err.Error())
 		finish(&report)
@@ -302,7 +407,11 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	}
 	fillAll := func(state Outcome, message string) {
 		for _, req := range p.catalog {
-			report.Profiles[0].Tests = append(report.Profiles[0].Tests, outcome(req, state, message))
+			result := outcome(req, state, message)
+			if p.checks != nil && !p.checks[req.ID] {
+				result = outcome(req, Skipped, excludedByFilter)
+			}
+			report.Profiles[0].Tests = append(report.Profiles[0].Tests, result)
 		}
 	}
 	failSetup := func(err error) (ConformanceReport, error) {
@@ -312,30 +421,20 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	if invalid != nil {
 		return failSetup(invalid)
 	}
-	filter, err := ginkgotypes.ParseLabelFilter(o.TestFilter)
-	if err != nil {
-		return failSetup(fmt.Errorf("invalid test filter: %w", err))
-	}
-	selected := func(req Requirement) bool {
-		level := RequiredLabel
-		if req.Optional() {
-			level = OptionalLabel
-		}
-		return filter([]string{req.ID, level, p.api, p.name, req.Feature})
-	}
-	if !slices.ContainsFunc(p.catalog, selected) {
+	if len(p.checks) == 0 {
+		report.Profiles[0].Name, report.Profiles[0].API = "", ""
 		fillAll(Skipped, excludedByFilter)
 		return abort(errors.New("no checks selected"))
 	}
-	if o.RunMode == Submission {
-		if err := validateMetadata(report); err != nil {
-			return failSetup(err)
-		}
+	if err := ctx.Err(); err != nil {
+		return failSetup(err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	o, err = connect(o)
+	o, err := connect(o)
 	if err != nil {
+		// Shared connection errors must not produce a writable Run report.
+		report.Profiles[0].Name, report.Profiles[0].API = "", ""
 		return failSetup(err)
 	}
 	d := o.Kubernetes.Discovery()
@@ -351,7 +450,7 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	}
 	for _, req := range p.catalog {
 		result := outcome(req, Skipped, excludedByFilter)
-		if selected(req) {
+		if p.checks[req.ID] {
 			result = check(req)
 		}
 		report.Profiles[0].Tests = append(report.Profiles[0].Tests, result)
@@ -426,6 +525,10 @@ func RunConformance(t *testing.T, options Options) {
 		defer cancel()
 	}
 	reports, err := RunAll(ctx, o)
+	if err != nil && len(reports) == 0 {
+		t.Errorf("%v (no reports written, any existing files are from an earlier run)", err)
+		return
+	}
 	for _, report := range reports {
 		if writeErr := WriteReports(o.ReportDirectory, o.ReportFormats, o.ReportPerAPI, report); writeErr != nil {
 			t.Errorf("write conformance report: %v", writeErr)

@@ -151,10 +151,10 @@ var placementDecisionProducer = profile{
 		}
 	},
 	validateEnvironment: func(e Environment) error {
-		if e.DecisionNamespace == "" {
+		if strings.TrimSpace(e.DecisionNamespace) == "" {
 			return errors.New("decision-namespace is required: select the namespace a scheduler publishes to")
 		}
-		return nil
+		return validateNamespaceName(e.DecisionNamespace)
 	},
 	observed: func(e Environment) (string, string, []ObjectReference) {
 		return "decision", e.DecisionNamespace, e.ObservedDecisions
