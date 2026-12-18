@@ -1097,6 +1097,55 @@ func TestUnitRunBlockedFakeDiscovery(t *testing.T) {
 	}
 }
 
+func TestUnitExplicitEmptyListsDoNotSelectDefaults(t *testing.T) {
+	for _, name := range []string{"apis", "profiles", "report-format"} {
+		fs := flag.NewFlagSet("observer", flag.ContinueOnError)
+		RegisterFlags(fs, &Options{})
+		for _, value := range []string{"", " ", ",", " , , "} {
+			if err := fs.Set(name, value); err == nil {
+				t.Errorf("accepted --%s=%q", name, value)
+			}
+		}
+	}
+}
+
+func TestUnitExplicitFlagsCannotFallBackToDefaults(t *testing.T) {
+	o := Options{Kubeconfig: "hub", Context: "inventory"}
+	fs := flag.NewFlagSet("observer", flag.ContinueOnError)
+	RegisterFlags(fs, &o)
+	before := o
+	for _, name := range []string{"kubeconfig", "context", "report-dir", "run-mode", "mode", "suite-version"} {
+		for _, value := range []string{"", "   "} {
+			if err := fs.Set(name, value); err == nil {
+				t.Errorf("accepted --%s=%q", name, value)
+			}
+		}
+	}
+	for _, value := range []string{"0", "0s", "-1s", "no-duration"} {
+		if err := fs.Set("timeout", value); err == nil {
+			t.Errorf("accepted --timeout=%q", value)
+		}
+	}
+	if o.Kubeconfig != before.Kubeconfig || o.Context != before.Context ||
+		o.ReportDirectory != before.ReportDirectory || o.RunMode != before.RunMode ||
+		o.Implementation.Mode != before.Implementation.Mode || o.Suite.Version != before.Suite.Version ||
+		o.Timeout != before.Timeout {
+		t.Fatal("invalid flags replaced defaults")
+	}
+	args := []string{
+		"--kubeconfig=other.yaml", "--context=west", "--report-dir=out", "--run-mode=submission",
+		"--mode=regional", "--suite-version=v1", "--timeout=2m",
+	}
+	if err := fs.Parse(args); err != nil {
+		t.Fatal(err)
+	}
+	if o.Kubeconfig != "other.yaml" || o.Context != "west" || o.ReportDirectory != "out" ||
+		o.RunMode != Submission || o.Implementation.Mode != "regional" ||
+		o.Suite.Version != "v1" || o.Timeout != 2*time.Minute {
+		t.Fatal("explicit flags did not replace defaults")
+	}
+}
+
 func TestUnitFlagHelp(t *testing.T) {
 	fs := flag.NewFlagSet("observer", flag.ContinueOnError)
 	var output bytes.Buffer

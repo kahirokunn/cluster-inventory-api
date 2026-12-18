@@ -279,8 +279,20 @@ one revision still fail.
 | `--report-format` | `html`, `yaml`, or both; defaults to `html` |
 | `--report-output` | `single` (default) or `per-api`; more than one selected profile requires `per-api` |
 
-Unknown APIs, profiles, or features fail the run. A claimed feature must belong
-to a selected profile.
+Omit both selectors to run only the ClusterProfile producer. Setting
+`--decision-namespace` or `--scheduler-name` alone does not select PlacementDecision.
+An empty `--apis`, `--profiles` or `--report-format` list fails the run, as do unknown
+APIs, profiles, or features. A claimed feature must belong to a selected profile.
+An empty `--supported-features` list claims no optional capabilities.
+
+In the suite's test binary, omit `--kubeconfig` and `--context` to use
+the standard Kubernetes loading rules. Downstream users can supply
+[their own defaults](#integrating-the-suite).
+To use the defaults for `--report-dir`, `--run-mode`, `--mode`,
+`--suite-version` or `--timeout`, omit those flags as well. The suite rejects
+explicit blank values for these flags and non-positive timeouts.
+For example, `--report-dir "$REPORT_DIR"` fails if the variable is empty
+so the suite cannot accidentally replace reports in the working directory.
 
 During development, `--test-filter` matches checks
 across the selected profiles. For example, when both APIs are selected,

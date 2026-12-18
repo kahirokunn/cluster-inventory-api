@@ -586,7 +586,10 @@ func RunConformance(t *testing.T, options Options) {
 	}
 }
 
-type csvFlag struct{ target *[]string }
+type csvFlag struct {
+	target       *[]string
+	requireValue bool
+}
 
 func (v csvFlag) String() string {
 	if v.target == nil {
@@ -595,22 +598,57 @@ func (v csvFlag) String() string {
 	return strings.Join(*v.target, ",")
 }
 
-func (v csvFlag) Set(s string) error { *v.target = splitList(s); return nil }
-func splitList(s string) []string {
+func (v csvFlag) Set(s string) error {
 	out := []string{}
 	for _, item := range strings.Split(s, ",") {
 		if item = strings.TrimSpace(item); item != "" {
 			out = append(out, item)
 		}
 	}
-	return out
+	if v.requireValue && len(out) == 0 {
+		return errors.New("expected at least one value")
+	}
+	*v.target = out
+	return nil
+}
+
+// Reject explicit zero values during parsing, before defaults can treat
+// them as omitted options. Preserve typed lookups for flag.Getter and pflag.
+type nonBlankFlag string
+
+func (v *nonBlankFlag) String() string { return string(*v) }
+func (*nonBlankFlag) Type() string     { return "string" }
+func (v *nonBlankFlag) Get() any       { return string(*v) }
+func (v *nonBlankFlag) Set(s string) error {
+	if strings.TrimSpace(s) == "" {
+		return errors.New("expected a non-blank value")
+	}
+	*v = nonBlankFlag(s)
+	return nil
+}
+
+type timeoutFlag time.Duration
+
+func (v *timeoutFlag) String() string { return time.Duration(*v).String() }
+func (*timeoutFlag) Type() string     { return "duration" }
+func (v *timeoutFlag) Get() any       { return time.Duration(*v) }
+func (v *timeoutFlag) Set(s string) error {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	if d <= 0 {
+		return errors.New("timeout must be positive")
+	}
+	*v = timeoutFlag(d)
+	return nil
 }
 
 // RegisterFlags adds observer options to a downstream command's own FlagSet.
 func RegisterFlags(fs *flag.FlagSet, o *Options) {
 	*o = defaults(*o)
-	fs.StringVar(&o.Kubeconfig, "kubeconfig", o.Kubeconfig, "kubeconfig of the inventory cluster")
-	fs.StringVar(&o.Context, "context", o.Context, "kubeconfig context")
+	fs.Var((*nonBlankFlag)(&o.Kubeconfig), "kubeconfig", "kubeconfig of the inventory cluster")
+	fs.Var((*nonBlankFlag)(&o.Context), "context", "kubeconfig context")
 	fs.StringVar(&o.Namespace, "namespace", o.Namespace, "inventory namespace")
 	fs.StringVar(
 		&o.ClusterManager,
@@ -640,11 +678,14 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 	for _, p := range registry {
 		apis, names = append(apis, p.api), append(names, p.name)
 	}
-	fs.Var(csvFlag{&o.APIs}, "apis", "APIs to observe ("+strings.Join(apis, ", ")+"); default "+apis[0])
-	fs.Var(csvFlag{&o.Profiles}, "profiles", "conformance profiles ("+strings.Join(names, ", ")+"); default "+names[0])
-	fs.Var(csvFlag{&o.SupportedFeatures}, "supported-features", "optional capabilities claimed by this implementation")
+	fs.Var(csvFlag{target: &o.APIs, requireValue: true}, "apis",
+		"APIs to observe ("+strings.Join(apis, ", ")+"); default "+apis[0])
+	fs.Var(csvFlag{target: &o.Profiles, requireValue: true}, "profiles",
+		"conformance profiles ("+strings.Join(names, ", ")+"); default "+names[0])
+	fs.Var(csvFlag{target: &o.SupportedFeatures}, "supported-features",
+		"optional capabilities claimed by this implementation")
 	fs.StringVar(&o.TestFilter, "test-filter", o.TestFilter, "development-only label expression")
-	fs.StringVar(&o.RunMode, "run-mode", o.RunMode, "development or submission")
+	fs.Var((*nonBlankFlag)(&o.RunMode), "run-mode", "development or submission")
 	fs.StringVar(
 		&o.Implementation.Organization,
 		"organization",
@@ -660,16 +701,16 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 		o.Implementation.Dirty,
 		"implementation source contains uncommitted changes",
 	)
-	fs.StringVar(&o.Implementation.Mode, "mode", o.Implementation.Mode, "implementation operating mode")
+	fs.Var((*nonBlankFlag)(&o.Implementation.Mode), "mode", "implementation operating mode")
 	fs.StringVar(&o.Implementation.URL, "url", o.Implementation.URL, "implementation URL")
-	fs.Var(csvFlag{&o.Implementation.Contact}, "contact", "maintainer contacts")
+	fs.Var(csvFlag{target: &o.Implementation.Contact}, "contact", "maintainer contacts")
 	fs.StringVar(
 		&o.Implementation.Reproduction,
 		"reproduction",
 		o.Implementation.Reproduction,
 		"pinned test source or reproduction artifact URL",
 	)
-	fs.StringVar(&o.Suite.Version, "suite-version", o.Suite.Version, "suite module version or source snapshot")
+	fs.Var((*nonBlankFlag)(&o.Suite.Version), "suite-version", "suite module version or source snapshot")
 	fs.StringVar(
 		&o.Suite.Revision,
 		"suite-revision",
@@ -677,8 +718,8 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 		"suite source commit; explicit for local replacements",
 	)
 	fs.BoolVar(&o.Suite.Dirty, "suite-dirty", o.Suite.Dirty, "suite source contains uncommitted changes")
-	fs.StringVar(&o.ReportDirectory, "report-dir", o.ReportDirectory, "report output directory")
-	fs.Var(csvFlag{&o.ReportFormats}, "report-format", "html,yaml")
+	fs.Var((*nonBlankFlag)(&o.ReportDirectory), "report-dir", "report output directory")
+	fs.Var(csvFlag{target: &o.ReportFormats, requireValue: true}, "report-format", "html,yaml")
 	fs.Func("report-output", "single or per-api", func(v string) error {
 		switch v {
 		case "single":
@@ -690,7 +731,7 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 		}
 		return nil
 	})
-	fs.DurationVar(&o.Timeout, "timeout", o.Timeout, "deadline for API observations")
+	fs.Var((*timeoutFlag)(&o.Timeout), "timeout", "positive duration shared by all selected API observations")
 }
 
 // Legacy CLI flags remain available to existing TestConformance importers.
