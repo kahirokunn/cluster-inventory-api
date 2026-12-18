@@ -59,7 +59,11 @@ func sampleDecision(name, scheduler string) *cp.PlacementDecision {
 // decisionSlice is one slice of a decision that meets every check: it is keyed,
 // indexed, named after its index, workload scoped, and explains each choice.
 func decisionSlice(index int, profiles ...string) *cp.PlacementDecision {
-	d := sampleDecision("app-"+strconv.Itoa(index), testScheduler)
+	return namedDecisionSlice("app-"+strconv.Itoa(index), index, profiles...)
+}
+
+func namedDecisionSlice(name string, index int, profiles ...string) *cp.PlacementDecision {
+	d := sampleDecision(name, testScheduler)
 	d.Labels = map[string]string{
 		cp.DecisionKeyLabel:   "app",
 		cp.DecisionIndexLabel: strconv.Itoa(index),
@@ -144,6 +148,170 @@ func TestUnitPlacementDecisionRun(t *testing.T) {
 	r.Environment.ObservedDecisions = nil
 	if err = ValidateReport(r, true); err == nil {
 		t.Fatal("submission without observed decisions was accepted")
+	}
+}
+
+func TestUnitSchedulerSelectsWholeDecisionRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		scheduler string
+		index     int
+		target    string
+		check     string
+		want      Outcome
+	}{
+		{"unnamed first slice", "", 0, "a", CheckDecisionIndexOrdering, Passed},
+		{"other scheduler in selected revision", testOther, 1, "b", CheckDecisionKeyCorrelation, Passed},
+		{"unnamed middle slice", "", 1, "b", CheckSchedulerNamePresence, NotSupported},
+		{"unnamed last slice", "", 2, "missing", CheckReferenceResolution, Failed},
+		{"another scheduler name", testOther, 2, "a", CheckReferenceUniqueness, Failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := []*cp.PlacementDecision{decisionSlice(0, "a"), decisionSlice(1, "b"), decisionSlice(2)}
+			parts[tc.index] = decisionSlice(tc.index, tc.target)
+			parts[tc.index].SchedulerName = tc.scheduler
+			other := sampleDecision("unrelated", testOther)
+			other.Labels = map[string]string{cp.DecisionKeyLabel: "app", decisionRevisionLabel: "other"}
+			o, _, _ := decisionOptions(t, parts[2], other, parts[1], parts[0], sampleDecision("plain", ""))
+			o.SupportedFeatures = []string{OrderedDecisionSlices}
+			r, err := Run(context.Background(), o)
+			if got := findResult(t, r, tc.check); got.Outcome != tc.want || (err != nil) != (tc.want == Failed) {
+				t.Fatalf("check=%+v, result=%s err=%v", got, r.Result, err)
+			}
+			if got := r.Environment.ObservedDecisions; len(got) != 3 || got[0].Name != "app-0" || got[2].Name != "app-2" {
+				t.Fatalf("unexpected observed slices: %+v", got)
+			}
+			if tc.scheduler == testOther {
+				got := findResult(t, r, CheckSchedulerNamePresence)
+				if got.Outcome != Passed || !strings.Contains(got.Message, testOther) ||
+					!strings.Contains(got.Message, parts[tc.index].Name) {
+					t.Fatalf("expected a reported name on the other scheduler's slice: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestUnitSchedulerFilterReportsUnattributedSlices(t *testing.T) {
+	unowned := decisionSlice(1, "missing")
+	unowned.SchedulerName = ""
+	delete(unowned.Labels, cp.DecisionKeyLabel)
+	blank := decisionSlice(2, "missing")
+	blank.SchedulerName = "  "
+	delete(blank.Labels, cp.DecisionKeyLabel)
+	o, _, _ := decisionOptions(t, decisionSlice(0, "a"), unowned, blank)
+	r, err := Run(context.Background(), o)
+	got := findResult(t, r, CheckDecisionKeyCorrelation)
+	if err == nil || r.Result != Partial || got.Outcome != Skipped || !strings.Contains(got.Message, "decisions/app-1") ||
+		len(r.Environment.ObservedDecisions) != 1 {
+		t.Fatalf("filtered key check=%+v, err=%v", got, err)
+	}
+	if refs := findResult(t, r, CheckReferenceResolution); refs.Outcome != Passed {
+		t.Fatalf("excluded slices changed the reference check: %+v", refs)
+	}
+	o.SchedulerName = "absent"
+	r, _ = Run(context.Background(), o)
+	got = findResult(t, r, CheckDecisionKeyCorrelation)
+	if got.Outcome != Unknown || !strings.Contains(got.Message, "decisions/app-1") ||
+		!strings.Contains(got.Message, "decisions/app-2") {
+		t.Fatalf("missing diagnostic when no slices match: %+v", got)
+	}
+	o.SchedulerName = ""
+	r, _ = Run(context.Background(), o)
+	if got := findResult(t, r, CheckDecisionKeyCorrelation); got.Outcome != Failed {
+		t.Fatalf("unfiltered key check=%+v", got)
+	}
+	unowned.SchedulerName = testOther
+	o, _, _ = decisionOptions(t, decisionSlice(0, "a"), unowned)
+	if r, err := Run(context.Background(), o); err != nil || r.Result != Success {
+		t.Fatalf("a known different scheduler affected the selected decision: %s, %v", r.Result, err)
+	}
+}
+
+func TestUnitSchedulerFilterCountsUnrelatedSlicesWithoutListingNames(t *testing.T) {
+	single := sampleDecision("single", "")
+	first := decisionSlice(0, "missing")
+	delete(first.Labels, cp.DecisionKeyLabel)
+	first.SchedulerName = ""
+	unrelated := namedDecisionSlice("other-0", 0, "missing")
+	unrelated.SchedulerName = ""
+	unrelated.Labels[cp.DecisionKeyLabel] = testOther
+	o, _, _ := decisionOptions(t, sampleDecision("selected", testScheduler), single, first, unrelated)
+	r, err := Run(context.Background(), o)
+	key := findResult(t, r, CheckDecisionKeyCorrelation)
+	if err != nil || key.Outcome != Passed || !strings.Contains(key.Message, "Excluded 3") ||
+		strings.Contains(key.Message, "decisions/") || len(r.Environment.ObservedDecisions) != 1 {
+		t.Fatalf("unexpected exclusions or selection: %+v, %v", key, err)
+	}
+}
+
+func TestUnitSchedulerFilterPreservesIndexEvidenceAcrossRevisions(t *testing.T) {
+	first, middle, last := decisionSlice(0, "a"), decisionSlice(1, "missing"), decisionSlice(2, "b")
+	first.Labels[decisionRevisionLabel], last.Labels[decisionRevisionLabel] = "r1", "r1"
+	middle.Labels[decisionRevisionLabel] = "r2"
+	middle.SchedulerName, last.SchedulerName = "", ""
+	// A later index in an unselected revision must not impose additional requirements.
+	extra := decisionSlice(6, "missing")
+	extra.Labels[decisionRevisionLabel], extra.SchedulerName = "r3", testOther
+	o, _, _ := decisionOptions(t, first, middle, last, extra)
+	o.SupportedFeatures = []string{OrderedDecisionSlices}
+	r, _ := Run(context.Background(), o)
+	key := findResult(t, r, CheckDecisionKeyCorrelation)
+	if key.Outcome != Passed || !strings.Contains(key.Message, "decisions/app-1") ||
+		strings.Contains(key.Message, "decisions/app-6") {
+		t.Errorf("expected only the unnamed revision in the key diagnostic: %+v", key)
+	}
+	if got := findResult(t, r, CheckDecisionIndexOrdering); got.Outcome != Skipped || r.Result != Partial {
+		t.Errorf("rolling update treated as a gap: %+v, result=%s", got, r.Result)
+	}
+	got := findResult(t, r, CheckReferenceResolution)
+	if got.Outcome != Passed || len(r.Environment.ObservedDecisions) != 2 {
+		t.Errorf("observed references outside the selected revision: %+v", got)
+	}
+}
+
+func TestUnitSchedulerFilterRejectsIndexFromAnotherSchedulerRevision(t *testing.T) {
+	first, middle, last := decisionSlice(0, "a"), decisionSlice(1, "missing"), decisionSlice(2, "b")
+	first.Labels[decisionRevisionLabel], last.Labels[decisionRevisionLabel] = "r1", "r1"
+	middle.Labels[decisionRevisionLabel], middle.SchedulerName = "r2", testOther
+	o, _, _ := decisionOptions(t, first, middle, last)
+	r, _ := Run(context.Background(), o)
+	if got := findResult(t, r, CheckDecisionKeyCorrelation); got.Outcome != Skipped || r.Result != Partial {
+		t.Fatalf("other scheduler filled a gap: %+v, result=%s", got, r.Result)
+	}
+	o.SupportedFeatures = []string{OrderedDecisionSlices}
+	r, _ = Run(context.Background(), o)
+	if got := findResult(t, r, CheckDecisionIndexOrdering); got.Outcome != Failed || r.Result != Failure {
+		t.Fatalf("missing index 1: %+v, result=%s", got, r.Result)
+	}
+	if got := findResult(t, r, CheckReferenceResolution); got.Outcome != Passed {
+		t.Fatalf("reference from excluded revision: %+v", got)
+	}
+
+	// With no filter the other revision is visible, including its dangling reference.
+	o.SchedulerName = ""
+	r, _ = Run(context.Background(), o)
+	if findResult(t, r, CheckDecisionKeyCorrelation).Outcome != Passed ||
+		findResult(t, r, CheckDecisionIndexOrdering).Outcome != Skipped ||
+		findResult(t, r, CheckReferenceResolution).Outcome != Failed {
+		t.Fatal("unfiltered run did not observe both revisions")
+	}
+}
+
+func TestUnitSchedulerFilterKeepsUnnamedSlicesWithTheirRevision(t *testing.T) {
+	first, last := decisionSlice(0, "a"), decisionSlice(2, "b")
+	first.Labels[decisionRevisionLabel], last.Labels[decisionRevisionLabel] = "r1", "r1"
+	other, middle := decisionSlice(0, "missing"), decisionSlice(1, "missing")
+	other.Name, other.SchedulerName, middle.SchedulerName = "old-0", testOther, ""
+	other.Labels[decisionRevisionLabel], middle.Labels[decisionRevisionLabel] = "r2", "r2"
+
+	o, _, _ := decisionOptions(t, first, last, other, middle)
+	o.SupportedFeatures = []string{OrderedDecisionSlices}
+	r, _ := Run(context.Background(), o)
+	if findResult(t, r, CheckDecisionKeyCorrelation).Outcome != Skipped ||
+		findResult(t, r, CheckDecisionIndexOrdering).Outcome != Failed ||
+		findResult(t, r, CheckReferenceResolution).Outcome != Passed {
+		t.Fatal("an unnamed slice from another scheduler's revision affected the selection")
 	}
 }
 
@@ -664,6 +832,11 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			id:        CheckDecisionKeyCorrelation, out: Failed, message: "decision-index 1 has no decision-key",
 		},
 		{
+			name:      "later slice cannot establish order without a key",
+			decisions: []runtime.Object{decisionSlice(0, "a"), unkeyed(decisionSlice(1, "b"))},
+			id:        CheckDecisionIndexOrdering, out: Failed, message: "without a decision-key",
+		},
+		{
 			name:      "empty decision-key on a later slice",
 			decisions: []runtime.Object{decisionSlice(0, "a"), labeled(decisionSlice(1, "b"), cp.DecisionKeyLabel, "")},
 			id:        CheckDecisionKeyCorrelation, out: Failed, message: "decision-index 1 has no decision-key",
@@ -741,6 +914,21 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			id:        CheckSchedulerNamePresence, out: NotSupported, message: testSampleSlice,
 		},
 		{
+			name:      "blank scheduler name",
+			decisions: []runtime.Object{sampleDecision("d", "  ")},
+			change:    func(o *Options, c *cpfake.Clientset) { o.SchedulerName = "" },
+			id:        CheckSchedulerNamePresence, out: NotSupported, message: testSampleSlice,
+		},
+		{
+			name: "blank reason",
+			decisions: []runtime.Object{func() runtime.Object {
+				d := decisionSlice(0, "a")
+				d.Decisions[0].Reason = " \t"
+				return d
+			}()},
+			id: CheckDecisionReasonPresence, out: NotSupported, message: "app-0",
+		},
+		{
 			name:      "no decision entries to verify a reason",
 			decisions: []runtime.Object{decisionSlice(0)},
 			id:        CheckDecisionReasonPresence, out: Skipped, message: "No decision entries",
@@ -791,6 +979,11 @@ func TestUnitPlacementDecisionChecks(t *testing.T) {
 			name:      "slices with different name bases",
 			decisions: []runtime.Object{decisionSlice(0, "a"), renamed(decisionSlice(1, "b"), "other-1")},
 			id:        CheckSliceNameMatchesIndex, out: NotSupported, message: "decisions/other-1",
+		},
+		{
+			name:      "scheduler filter matches no decisions",
+			decisions: []runtime.Object{sampleDecision("d", testOther)},
+			id:        CheckReferenceResolution, out: Unknown, message: `schedulerName "scheduler"`,
 		},
 		{
 			name:      "nothing published",

@@ -65,9 +65,29 @@ test setup must establish that correspondence.
 ### PlacementDecision Producer
 
 This profile observes the PlacementDecisions a scheduler publishes in the
-selected decision namespace, optionally narrowed to one `schedulerName`. A
-decision can span multiple slices with the same `multicluster.x-k8s.io/decision-key`.
-During a reschedule, the suite checks key correlation across revisions. It checks
+selected decision namespace. A decision can span multiple slices with the same
+`multicluster.x-k8s.io/decision-key`. With `--scheduler-name`, one matching slice
+selects all slices with that key and revision, including slices that omit
+`schedulerName` or report a different name. A duplicate target or a dangling
+reference in any of those slices fails the corresponding check.
+
+A slice without a key must match the scheduler name itself. If both fields
+are absent, the filter cannot attribute the slice to a scheduler. The key
+check counts these exclusions. A positive index proves that the slice needs
+a key, so the report names it and changes an otherwise passing key check to
+`skipped`. In a shared namespace this can make the result `partial` even if
+another scheduler published the slice.
+Omit the filter to check every slice in the namespace.
+
+During a reschedule, the suite looks for earlier indexes under the same key
+in all selected revisions. Another revision can explain an earlier index
+only if none of its slices names a scheduler. For example, A publishes
+indexes 0 and 2 in one revision. In another revision, index 0 names B and
+index 1 omits the name. With `--scheduler-name A`, the suite still reports
+the gap at index 1. The key check names excluded slices that contribute
+to the sequence starting at index 0 for a selected key. It counts other
+unnamed exclusions without listing their names. Only selected slices can
+introduce a gap or a reference to check. The suite checks
 target uniqueness and slice ordering within each key and `multicluster.x-k8s.io/decision-revision`,
 so the same ClusterProfile can appear in both the old and new results. KEP-5313 names
 `decision-revision` once, as a value consumers SHOULD group slices by. It does not define the
@@ -81,6 +101,15 @@ as the scheduler published them.
 | ClusterProfile reference uniqueness | All slices of a decision | Each ClusterProfile listed at most once |
 | Decision key correlation | Published keys and indexes | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
+
+The suite lists decisions and referenced ClusterProfiles separately. Changes
+between those reads can look like missing references. Use stable test data.
+Each referenced namespace requires a separate list request, so large runs
+may need a longer `--timeout`.
+
+An empty `decisions: []` is a valid scheduling result. It has no missing or
+duplicate references. If there are no PlacementDecision objects at all,
+the suite reports `unknown` for the decision checks.
 
 A single-slice decision needs neither label. A positive `decision-index` proves
 that a slice belongs to a multi-slice decision, so an empty or missing key on
@@ -158,7 +187,8 @@ The root `make test-conformance` target also accepts observer flags through
 #### PlacementDecision Tests
 
 Select the PlacementDecision API and the namespace the scheduler publishes to.
-`--scheduler-name` narrows the observed decisions to one scheduler:
+This example selects decision revisions with a slice published by
+`fleet-scheduler` as described in [PlacementDecision Producer](#placementdecision-producer).
 
 ```sh
 cd conformance
@@ -204,8 +234,8 @@ PlacementDecision features:
 | --- | --- |
 | `OrderedDecisionSlices` | At least one revision contains multiple indexed slices. In a revision using `decision-index`, every slice has one and the values run 0, 1, 2, ... without gaps or duplicates. |
 | `WorkloadScopedDecisions` | At least one decision uses `placement-key`. Within each decision using it, every slice carries the same non-empty value. Independent decisions can omit the label. |
-| `SchedulerName` | Every slice reports `schedulerName` |
-| `DecisionReason` | Every decision entry reports a `reason`. The check is skipped if all observed slices are empty. |
+| `SchedulerName` | Every selected slice reports a non-blank `schedulerName`. This checks presence. Slices in the same revision may name different schedulers. |
+| `DecisionReason` | Every decision entry reports a non-blank `reason`. The check is skipped if all observed slices are empty. |
 | `DeterministicSliceNames` | Within a decision revision, slice names share a base and identify distinct decimal indexes. For example, `job-001` matches a `decision-index` of `1`. A second slice named `job-1` would identify the same position. |
 
 The naming check ignores a single-slice decision such as `app-last` when it has
@@ -215,9 +245,10 @@ when the scheduler claims `DeterministicSliceNames`.
 
 Ordering deviations affect the overall result when the scheduler claims
 `OrderedDecisionSlices`. A single slice at index 0 leaves ordering unverified.
-During a reschedule, if an earlier index is visible only in another revision
-of the same key, the observer skips the ordering check. Duplicate indexes
-within one revision still fail.
+During a reschedule, the observer skips the ordering check if another
+revision accounts for the missing indexes under the
+[selection rules](#placementdecision-producer). Duplicate indexes within
+one revision still fail.
 
 #### Suite Level Options
 
@@ -228,7 +259,7 @@ within one revision still fail.
 | `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
 | `--decision-namespace` | Namespace a scheduler publishes PlacementDecisions to; required when that profile is selected |
-| `--scheduler-name` | `schedulerName` selection; empty inspects all schedulers |
+| `--scheduler-name` | Select revisions containing a matching slice, including all slices with that key and revision. Empty or omitted selects all schedulers. |
 | `--apis`, `--profiles` | API/profile selection: `ClusterProfile`, `PlacementDecision` and `CLUSTERPROFILE-PRODUCER`, `PLACEMENTDECISION-PRODUCER`; defaults to the ClusterProfile producer |
 | `--supported-features` | Comma-separated Optional capabilities claimed by the implementation |
 | `--test-filter` | Development-only label expression using check IDs, API/profile names, Required, Optional, or features |
