@@ -247,6 +247,7 @@ type profile struct {
 	observed func(Environment) (kind, namespace string, objects []ObjectReference)
 	// namespaceColumn heads the matrix column showing that namespace.
 	namespaceColumn string
-	// observe reads the implementation's output once and returns the check for each requirement.
+	// observe returns a nil check on setup failure. If observation is interrupted,
+	// the check still reports completed work alongside the returned error.
 	observe func(context.Context, Options, *ConformanceReport, map[string]bool) (func(Requirement) TestResult, error)
 }

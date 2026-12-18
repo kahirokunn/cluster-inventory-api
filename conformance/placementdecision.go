@@ -231,7 +231,13 @@ func observePlacementDecisions(
 	for _, d := range s.decisions {
 		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
 	}
-	return func(req Requirement) TestResult { return checkDecisions(req, s) }, nil
+	check := func(req Requirement) TestResult { return checkDecisions(req, s) }
+	for _, ns := range slices.Sorted(maps.Keys(s.profileErrors)) {
+		if err := observationContextError(ctx, s.profileErrors[ns]); err != nil {
+			return check, fmt.Errorf("list referenced ClusterProfiles in namespace %q: %w", ns, err)
+		}
+	}
+	return check, observationContextError(ctx, s.listError)
 }
 
 // A group is identified by a decision key or name base within a namespace and revision.
@@ -302,6 +308,10 @@ func listReferencedProfiles(
 	slices.Sort(namespaces)
 	profiles, errs := map[types.NamespacedName]bool{}, map[string]error{}
 	for _, namespace := range slices.Compact(namespaces) {
+		if err := ctx.Err(); err != nil {
+			errs[namespace] = err
+			continue
+		}
 		list, err := o.ClusterInventory.ApisV1alpha2().ClusterProfiles(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			errs[namespace] = err
