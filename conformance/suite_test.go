@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -453,6 +454,49 @@ func TestUnitRunPreservesContextErrors(t *testing.T) {
 	if _, err := Run(ctx, o); err != context.DeadlineExceeded {
 		t.Fatalf("expected context.DeadlineExceeded, got %T: %v", err, err)
 	}
+	cause := errors.New("caller deadline expired")
+	ctx, cancel = context.WithDeadlineCause(t.Context(), time.Unix(0, 0), cause)
+	defer cancel()
+	r, err := Run(ctx, o)
+	if !errors.Is(err, cause) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost caller deadline cause: %v", err)
+	}
+	if WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
+		t.Error("a deadline before observation produced a writable report")
+	}
+	reports, err := RunAll(ctx, o)
+	if len(reports) != 0 || !errors.Is(err, cause) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline before observation returned %d reports, err=%v", len(reports), err)
+	}
+}
+
+func TestUnitListTransportTimeoutPreservesCause(t *testing.T) {
+	o, _, c := sampleOptions()
+	c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, &url.Error{Op: "Get", Err: fmt.Errorf("read inventory: %w", os.ErrDeadlineExceeded)}
+	})
+	r, err := Run(t.Context(), o)
+	if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) ||
+		!strings.Contains(strings.Join(r.Errors, " "), "read inventory") {
+		t.Fatalf("lost transport timeout: %v, %v", err, r.Errors)
+	}
+}
+
+func TestUnitListServerTimeoutPreservesCause(t *testing.T) {
+	for _, timeout := range []error{
+		apierrors.NewTimeoutError("inventory timed out", 0),
+		apierrors.NewServerTimeout(corev1.Resource(testProfileResource), "list", 0),
+	} {
+		o, _, c := sampleOptions()
+		c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, timeout
+		})
+		r, err := Run(t.Context(), o)
+		if !errors.Is(err, timeout) || !errors.Is(err, context.DeadlineExceeded) ||
+			findResult(t, r, CheckAPIAvailability).Outcome != Unknown {
+			t.Errorf("lost Kubernetes timeout %v: %v, %v", timeout, err, r.Errors)
+		}
+	}
 }
 
 func TestUnitSecondProfilePreservesListTimeout(t *testing.T) {
@@ -685,6 +729,71 @@ func TestUnitCustomTransportKeepsCompletedListOnCancellation(t *testing.T) {
 	}
 }
 
+func TestUnitFileTokenKeepsCompletedUnauthorizedResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(
+				`{"kind":"Status","apiVersion":"v1","status":"Failure","code":401,"message":"expired file token"}`)),
+		}, nil
+	})
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: client.Transport, BearerTokenFile: token}
+	r, err := Run(ctx, o)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(strings.Join(r.Errors, " "), "expired file token") {
+		t.Fatalf("lost authentication failure or cancellation: %v, %v", err, r.Errors)
+	}
+}
+
+func TestUnitUnauthorizedResponseSurvivesBlockedRefresh(t *testing.T) {
+	// Simulate the credential wrapper waiting for new credentials after
+	// its transport has returned an HTTP 401 to it.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	body, writer := io.Pipe()
+	defer func() { _ = body.Close() }()
+	go func() {
+		// Deliver the body after the headers. Cancel only once the client
+		// has consumed it, while the refresh is still waiting.
+		_, _ = io.WriteString(writer,
+			`{"kind":"Status","apiVersion":"v1","status":"Failure","code":401,"message":"expired credential"}`)
+		cancel()
+		_ = writer.Close()
+	}()
+	server := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       body,
+		}, nil
+	})
+	inner := authenticatedTransport{RoundTripper: server.Transport, refreshOnUnauthorized: true}
+	refresh := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		resp, err := inner.RoundTrip(req)
+		<-release
+		return resp, err
+	})
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: observationTransport{refresh.Transport}}
+	result := waitObservation(t, startObservation(ctx, o))
+	if !errors.Is(result.err, context.Canceled) ||
+		!strings.Contains(strings.Join(result.report.Errors, " "), "expired credential") {
+		t.Fatalf("lost rejection during refresh: %v, %v", result.err, result.report.Errors)
+	}
+}
+
 func TestUnitCompletedAPIErrorSurvivesLateCancellation(t *testing.T) {
 	o, k, _ := sampleOptions()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -798,6 +907,80 @@ func TestUnitCancellationStopsWaitingForClientSetup(t *testing.T) {
 	if !errors.Is(result.err, context.Canceled) || !errors.Is(result.err, cause) ||
 		WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, result.report) == nil {
 		t.Fatalf("incomplete setup produced writable output or lost cancellation: %v", result.err)
+	}
+}
+
+func TestUnitCancellationCauseIsNotADiscoveryResponse(t *testing.T) {
+	missing := apierrors.NewNotFound(corev1.Resource("pods"), "other")
+	for _, cause := range []error{
+		missing, errors.Join(context.Canceled, missing), os.ErrDeadlineExceeded,
+		apierrors.NewTimeoutError("unrelated request timed out", 0),
+		errors.New("rate: Wait(n=1) would exceed context deadline"),
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			o, _, _ := sampleOptions()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			server := observationServer(t, func(_ http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/apis/"+cp.GroupVersion.String() {
+					return false
+				}
+				cancel(cause)
+				<-r.Context().Done()
+				return true
+			})
+			o.Kubernetes, o.ClusterInventory, o.Config = nil, nil, &rest.Config{Host: server.URL}
+			r, err := Run(ctx, o)
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) ||
+				findResult(t, r, CheckAPIAvailability).Outcome != Unknown || r.Result != Undetermined ||
+				errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("caller cancellation was mistaken for a discovery failure: %s, %v", r.Result, err)
+			}
+		})
+	}
+}
+
+func TestUnitInjectedDiscoveryResultAfterCancellationIsIgnored(t *testing.T) {
+	o, k, _ := sampleOptions()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("stop discovery")
+	missing := apierrors.NewNotFound(corev1.Resource("apis"), cp.GroupVersion.String())
+	k.PrependReactor("get", "resource", func(clienttesting.Action) (bool, runtime.Object, error) {
+		cancel(cause)
+		return true, nil, missing
+	})
+	r, err := Run(ctx, o)
+	if !errors.Is(err, cause) || !errors.Is(err, context.Canceled) || errors.Is(err, missing) ||
+		findResult(t, r, CheckAPIAvailability).Outcome != Unknown || r.Result != Undetermined {
+		t.Fatalf("late discovery result changed the canceled observation: %s, %v", r.Result, err)
+	}
+}
+
+func TestUnitDiscoveryFailureSurvivesCancellation(t *testing.T) {
+	missing := apierrors.NewNotFound(corev1.Resource("apis"), cp.GroupVersion.String())
+	for _, cause := range []error{context.Canceled, apierrors.NewNotFound(corev1.Resource("pods"), "other")} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			o, _, _ := sampleOptions()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			server := observationServer(t, func(http.ResponseWriter, *http.Request) bool { return false })
+			client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != "/apis/"+cp.GroupVersion.String() {
+					return server.Client().Transport.RoundTrip(req)
+				}
+				cancel(cause)
+				return nil, errors.Join(cause, missing)
+			})
+			o.Kubernetes, o.ClusterInventory = nil, nil
+			o.Config = &rest.Config{Host: server.URL, Transport: client.Transport}
+			r, err := Run(ctx, o)
+			if !errors.Is(err, cause) || !errors.Is(err, missing) || !errors.Is(err, context.Canceled) ||
+				findResult(t, r, CheckAPIAvailability).Outcome != Failed || r.Result != Failure ||
+				!strings.Contains(err.Error(), "conformance result: failure") {
+				t.Fatalf("lost discovery failure: %s, %v", r.Result, err)
+			}
+		})
 	}
 }
 
@@ -1609,6 +1792,61 @@ func TestUnitSubmissionReportsVersionLookupFailure(t *testing.T) {
 		len(r.Errors) == 0 || !strings.Contains(r.Errors[0], message) || r.Profiles[0].Result != Success {
 		t.Fatalf("lost version error or completed results: %v, %v", err, r.Errors)
 	}
+	o.ExpectedClusters = 2
+	r, err = Run(t.Context(), o)
+	if r.Result != Failure || !apierrors.IsForbidden(err) ||
+		!strings.Contains(err.Error(), "conformance result: failure") {
+		t.Fatalf("lost concurrent version and conformance failures: %s, %v", r.Result, err)
+	}
+}
+
+func TestUnitMissingServerVersionSurvivesNamespaceFailure(t *testing.T) {
+	server := observationServer(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == testVersionPath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{}"))
+		} else {
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	o, _, _ := sampleOptions()
+	o.Config, o.Kubernetes, o.ClusterInventory = &rest.Config{Host: server.URL}, nil, nil
+	r, err := Run(t.Context(), o)
+	if !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "gitVersion") ||
+		len(r.Errors) != 2 || !strings.Contains(r.Errors[0], "gitVersion") || !strings.Contains(r.Errors[1], testInventory) {
+		t.Fatalf("expected both missing version and namespace errors: %v, %v", r.Errors, err)
+	}
+}
+
+func TestUnitVersionErrorSurvivesLaterObservationFailure(t *testing.T) {
+	for _, mode := range []string{Submission, Development} {
+		for _, stage := range []string{"namespace", "list"} {
+			t.Run(mode+"/"+stage, func(t *testing.T) {
+				o, k, c := sampleOptions()
+				o.RunMode = mode
+				denied := apierrors.NewForbidden(corev1.Resource("version"), "", errors.New("denied version"))
+				k.PrependReactor("get", "version", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, denied
+				})
+				timeout := func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, context.DeadlineExceeded
+				}
+				if stage == "namespace" {
+					k.PrependReactor("get", "namespaces", timeout)
+				} else {
+					c.PrependReactor("list", testProfileResource, timeout)
+				}
+				r, err := Run(t.Context(), o)
+				messages := strings.Join(r.Errors, " ")
+				wantVersionError := mode == Submission
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(messages, context.DeadlineExceeded.Error()) ||
+					errors.Is(err, denied) != wantVersionError || strings.Contains(messages, denied.Error()) != wantVersionError {
+					t.Fatalf("err=%v report=%v", err, r.Errors)
+				}
+			})
+		}
+	}
 }
 
 func TestUnitRunAllFiltersAcrossProfiles(t *testing.T) {
@@ -1688,7 +1926,7 @@ func TestUnitRunPreservesObservationCancellation(t *testing.T) {
 	}
 	for _, connection := range []string{"configured", "injected"} {
 		for _, path := range paths {
-			for _, cause := range []string{"timeout", "cancel", "parent deadline"} {
+			for _, cause := range []string{"timeout", "cancel", "parent deadline", "custom cause"} {
 				t.Run(connection+path+"/"+cause, func(t *testing.T) {
 					t.Parallel()
 					checkObservationCancellation(t, connection, path, cause)
@@ -1737,8 +1975,9 @@ func checkObservationCancellation(t *testing.T, connection, path, cause string) 
 		}
 	}
 	o.Timeout = 5 * time.Second
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	abort := errors.New("caller stopped observation")
 	switch cause {
 	case "timeout":
 		o.Timeout = time.Second
@@ -1754,11 +1993,19 @@ func checkObservationCancellation(t *testing.T, connection, path, cause string) 
 		t.Fatal("observation request did not start")
 	}
 	want := context.DeadlineExceeded
-	if cause == "cancel" {
+	switch cause {
+	case "cancel":
 		want = context.Canceled
-		cancel()
+		cancel(nil)
+	case "custom cause":
+		want = context.Canceled
+		cancel(abort)
 	}
 	result := waitObservation(t, done)
+	if cause == "custom cause" && (!errors.Is(result.err, abort) ||
+		!strings.Contains(strings.Join(result.report.Errors, " "), abort.Error())) {
+		t.Fatalf("lost cancellation cause: err=%v report=%v", result.err, result.report.Errors)
+	}
 	if !errors.Is(result.err, want) || result.report.Result != Undetermined {
 		t.Fatalf("result=%s err=%v", result.report.Result, result.err)
 	}

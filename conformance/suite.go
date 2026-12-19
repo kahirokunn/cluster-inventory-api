@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -681,7 +682,11 @@ func awaitClientCall[T any](ctx context.Context, observe func() (T, error)) (T, 
 	done := make(chan result, 1)
 	go func() {
 		value, err := observe()
-		done <- result{value: value, err: err}
+		// A context-free call can return after cancellation. Do not let
+		// the order in which the waiter runs turn a late error into evidence.
+		if ctx.Err() == nil {
+			done <- result{value: value, err: err}
+		}
 	}()
 	select {
 	case <-ctx.Done():
@@ -907,9 +912,16 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 // run observes one profile; invalid is a setup error already found in the options.
 func run(ctx context.Context, o Options, p profileRun, invalid error) (ConformanceReport, error) {
 	report := newReport(o, p.profile)
+	var versionErr error
 	abort := func(err error) (ConformanceReport, error) {
 		report.Errors = append(report.Errors, err.Error())
+		if versionErr != nil {
+			err = errors.Join(versionErr, err)
+		}
 		finish(&report)
+		if report.Result == Failure {
+			err = errors.Join(err, fmt.Errorf("conformance result: %s", report.Result))
+		}
 		return report, err
 	}
 	fillAll := func(state Outcome, message string) {
@@ -936,16 +948,30 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 	if err := observationContextError(ctx, ctx.Err()); err != nil {
 		return failSetup(err)
 	}
-	d := o.Kubernetes.Discovery()
-	info, versionErr := serverVersion(ctx, d)
-	if versionErr == nil && info != nil {
-		report.Environment.KubernetesVersion = info.GitVersion
+	info, err := serverVersion(ctx, o.Kubernetes.Discovery())
+	if err == nil {
+		if info == nil || strings.TrimSpace(info.GitVersion) == "" {
+			err = errors.New("missing gitVersion in /version response")
+		} else {
+			report.Environment.KubernetesVersion = info.GitVersion
+		}
 	}
-	if err := ctx.Err(); err != nil {
+	if cause := observationContextError(ctx, err); cause != nil {
+		if ctx.Err() != nil && errors.Is(cause, ctx.Err()) {
+			return failSetup(cause)
+		}
+		err = cause
+	}
+	// Submissions require the server version. Keep a failed lookup even
+	// when a later observation also fails, but finish any remaining checks.
+	if err != nil && o.RunMode == Submission {
+		versionErr = fmt.Errorf("read Kubernetes version: %w", err)
+		report.Errors = append(report.Errors, versionErr.Error())
+	} else if err != nil {
+		slog.WarnContext(ctx, "Kubernetes version unavailable during development run", "profile", p.name, "error", err)
+	}
+	if err := observationContextError(ctx, ctx.Err()); err != nil {
 		return failSetup(err)
-	}
-	if cause := observationContextError(ctx, versionErr); cause != nil {
-		versionErr = cause
 	}
 	check, err := p.observe(ctx, o, &report, p.checks)
 	if check == nil {
@@ -963,10 +989,11 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 	}
 	finish(&report)
 	if o.RunMode == Submission {
-		// The server version is required only for submission. A timeout on
-		// this request alone does not invalidate the other observations.
 		if versionErr != nil {
-			return abort(fmt.Errorf("read Kubernetes version: %w", versionErr))
+			if result := report.Profiles[0].Result; result != Success {
+				return report, errors.Join(versionErr, fmt.Errorf("conformance result: %s", result))
+			}
+			return report, versionErr
 		}
 		if err := ValidateReport(report, true); err != nil {
 			return abort(err)
@@ -1044,14 +1071,15 @@ func rateLimitExceedsDeadline(ctx context.Context, err error) bool {
 // readNamespace fails setup when a selected namespace is missing. Forbidden is
 // tolerated because observing the objects in it does not need namespace access.
 func readNamespace(ctx context.Context, o Options, role, namespace string) error {
-	if _, err := o.Kubernetes.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{}); err != nil &&
-		!apierrors.IsForbidden(err) {
+	if _, err := o.Kubernetes.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{}); err != nil {
 		if cause := observationContextError(ctx, err); cause != nil {
 			err = cause
+		} else if apierrors.IsForbidden(err) {
+			return nil
 		}
 		return fmt.Errorf("read %s namespace %q: %w", role, namespace, err)
 	}
-	return nil
+	return observationContextError(ctx, ctx.Err())
 }
 
 func observeClusterProfiles(
