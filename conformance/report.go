@@ -471,7 +471,20 @@ type matrixEntry struct {
 // matrixGroup is the exact profile, specification, suite, and API tuple a report was tested against.
 type matrixGroup struct{ profile, spec, suite, api string }
 
-var escapeCell = strings.NewReplacer("|", "\\|", "\n", " ", "\r", " ", "<", "&lt;", ">", "&gt;").Replace
+// Quote submitted values so Markdown cannot
+// format names such as prod-__eu__-fleet or collapse significant spaces.
+// Encode the code span and table delimiters inside the quoted string.
+func matrixValue(name string) string {
+	if name == "" {
+		return ""
+	}
+	escape := strings.NewReplacer("`", "\\x60", "|", "\\x7c")
+	quoted := strconv.Quote(name)
+	if strings.Trim(name, " ") != name || strings.Contains(name, "  ") {
+		quoted = strings.ReplaceAll(quoted, " ", `\x20`)
+	}
+	return "`" + escape.Replace(quoted) + "`"
+}
 
 // featureStatus is "Unclaimed", "passed", or the first non-passing outcome of a claimed feature.
 func featureStatus(p ProfileReport, feature string) string {
@@ -546,22 +559,36 @@ func GenerateMatrix(reportsDirectory string, w io.Writer) error {
 		out.WriteString("No accepted reports.\n")
 	}
 	var group matrixGroup
+	multipleProfiles := len(entries) > 1 &&
+		entries[0].report.Profiles[0].Name != entries[len(entries)-1].report.Profiles[0].Name
 	for _, e := range entries {
 		r := e.report
 		p := r.Profiles[0]
 		def, _ := lookupProfile(p.Name)
 		_, namespace, _ := def.observed(r.Environment)
+		filterColumn, filter := "Manager filter", r.Environment.ClusterManager
+		if p.API == PlacementDecisionAPI {
+			filterColumn, filter = "Scheduler filter", r.Environment.SchedulerName
+		}
 		if g := (matrixGroup{p.Name, r.Specification.Revision, r.Suite.Revision, r.API.Revision}); g != group {
+			if group.profile != "" {
+				out.WriteByte('\n')
+			}
+			heading := r.API.GroupVersion
+			if multipleProfiles {
+				heading += " · " + p.Name
+			}
 			group = g
 			columns := slices.Concat(
-				[]string{"Implementation", "Version / commit", "Mode", "Profile", "Result", def.namespaceColumn, "Run date"},
+				[]string{"Implementation", "Version / commit", "Mode", "Profile", "Result"},
+				[]string{def.namespaceColumn, filterColumn, "Run date"},
 				def.features,
 				[]string{"Report"},
 			)
 			fmt.Fprintf(
 				&out,
 				"## %s\n\nSpecification: `%s` · Suite: `%s` · API types: `%s`\n\n",
-				r.API.GroupVersion,
+				heading,
 				r.Specification.Revision,
 				r.Suite.Revision,
 				r.API.Revision,
@@ -570,15 +597,16 @@ func GenerateMatrix(reportsDirectory string, w io.Writer) error {
 		}
 		fmt.Fprintf(
 			&out,
-			"| %s / %s | %s / `%s` | %s | %s | %s | %s | %s |",
-			escapeCell(r.Implementation.Organization),
-			escapeCell(r.Implementation.Project),
-			escapeCell(r.Implementation.Version),
+			"| %s / %s | %s / `%s` | %s | %s | %s | %s | %s | %s |",
+			matrixValue(r.Implementation.Organization),
+			matrixValue(r.Implementation.Project),
+			matrixValue(r.Implementation.Version),
 			r.Implementation.Revision,
-			escapeCell(r.Implementation.Mode),
+			matrixValue(r.Implementation.Mode),
 			p.Name,
 			p.Result,
-			escapeCell(namespace),
+			namespace,
+			matrixValue(filter),
 			r.Date,
 		)
 		for _, f := range def.features {
