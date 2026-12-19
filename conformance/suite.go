@@ -18,16 +18,25 @@ package conformance
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	ginkgotypes "github.com/onsi/ginkgo/v2/types"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -38,6 +47,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	cpclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned"
 )
@@ -116,13 +126,30 @@ func selectProfiles(o Options) ([]profile, error) {
 	return selected, nil
 }
 
+const httpsScheme = "https"
+
+// Reject connection settings that would be ignored by an injected client or REST config.
+func validateConnectionOptions(o Options) error {
+	if o.kubeconfigFlag.invalid && strings.TrimSpace(o.Kubeconfig) == "" {
+		return errors.New("empty, ambiguous or unreadable --kubeconfig: register flags before parsing")
+	}
+	hasSelection := o.Context != "" || o.Kubeconfig != "" && o.Kubeconfig != o.kubeconfigFlag.inherited
+	if o.Kubernetes != nil && o.ClusterInventory != nil && (hasSelection || o.Config != nil) {
+		return errors.New("omit --kubeconfig, --context and Options.Config when supplying both clients")
+	}
+	if hasSelection && o.Config != nil {
+		return errors.New("cannot combine --kubeconfig or --context with Options.Config")
+	}
+	return nil
+}
+
 func validateOptions(o Options, selected []profile) error {
 	allowed := make([]string, 0, len(selected))
 	for _, p := range selected {
 		allowed = append(allowed, p.features...)
 	}
-	if o.invalidKubeconfigFlag && strings.TrimSpace(o.Kubeconfig) == "" {
-		return errors.New("empty, ambiguous or unreadable --kubeconfig: register flags before parsing")
+	if err := validateConnectionOptions(o); err != nil {
+		return err
 	}
 	if o.Timeout <= 0 {
 		return errors.New("timeout must be positive")
@@ -189,31 +216,343 @@ func newReport(o Options, p profile) ConformanceReport {
 	}
 }
 
-func connect(o Options) (Options, error) {
+// Check the selected user's original credentials before client-go merges
+// token sources or drops an incomplete key. Check the selected proxy here
+// as well, since client-go validation errors can include its full URL.
+type validatedKubeconfigLoader struct {
+	*clientcmd.ClientConfigLoadingRules
+	contextName string
+}
+
+func (l validatedKubeconfigLoader) Load() (*clientcmdapi.Config, error) {
+	raw, err := l.ClientConfigLoadingRules.Load()
+	if err != nil {
+		return nil, kubeconfigLoadError(err, l.GetLoadingPrecedence())
+	}
+	name := l.contextName
+	if name == "" {
+		name = raw.CurrentContext
+	}
+	explicit := l.ExplicitPath != "" || l.contextName != ""
+	if explicit && name == "" {
+		return nil, clientcmd.ErrNoContext
+	}
+	// Without a matching context, client-go still validates the cluster
+	// stored under the empty name, if the kubeconfig defines one.
+	clusterName, user := "", ""
+	if selected := raw.Contexts[name]; selected != nil {
+		clusterName, user = selected.Cluster, selected.AuthInfo
+	} else if name != "" {
+		return nil, fmt.Errorf("context %q does not exist", name)
+	}
+	cluster := raw.Clusters[clusterName]
+	if (clusterName != "" && cluster == nil) || (explicit && clusterName == "") {
+		return nil, fmt.Errorf("context %q has no matching cluster %q", name, clusterName)
+	}
+	server := ""
+	if cluster != nil {
+		server = cluster.Server
+	}
+	// Validate before clientcmd can remove URL components from a path prefix.
+	if !explicit && server == "" {
+		server = clientcmd.ClusterDefaults.Server
+	}
+	if !validServerAddress(server) {
+		return nil, fmt.Errorf("invalid server for cluster %q in context %q: %s", clusterName, name, serverAddressHint)
+	}
+	auth := raw.AuthInfos[user]
+	if user != "" && auth == nil {
+		return nil, fmt.Errorf("user %q for context %q does not exist", user, name)
+	}
+	if auth != nil {
+		if err := validateKubeconfigUser(auth, server); err != nil {
+			return nil, fmt.Errorf("user %q in context %q: %w", user, name, err)
+		}
+	}
+	if cluster == nil || cluster.ProxyURL == "" {
+		return raw, nil
+	}
+	u, err := url.Parse(cluster.ProxyURL)
+	if err != nil || !validURLHost(u) || (u.Scheme != "http" && u.Scheme != httpsScheme && u.Scheme != "socks5") {
+		return nil, fmt.Errorf("invalid proxy address for cluster %q in context %q", clusterName, name)
+	}
+	return raw, nil
+}
+
+// client-go formats per-file errors as strings, sometimes including the
+// entire list of clusters or users. Keep file system errors for known paths
+// but omit the contents of decoding errors.
+func kubeconfigLoadError(err error, paths []string) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr
+	}
+	if failures, ok := err.(interface{ Errors() []error }); ok {
+		for _, failure := range failures.Errors() {
+			for _, path := range paths {
+				detail, found := strings.CutPrefix(failure.Error(), "error loading config file \""+path+"\": ")
+				if !found {
+					continue
+				}
+				if strings.HasPrefix(detail, "open "+path+": ") || strings.HasPrefix(detail, "read "+path+": ") {
+					return fmt.Errorf("cannot read kubeconfig: %s", detail)
+				}
+				return fmt.Errorf("cannot decode kubeconfig %q: check syntax and duplicate names", path)
+			}
+		}
+	}
+	return fmt.Errorf("cannot load kubeconfig from %q: check access, syntax and duplicate names", paths)
+}
+
+func loadKubeconfig(o Options) (*rest.Config, error) {
+	rules := validatedKubeconfigLoader{clientcmd.NewDefaultClientConfigLoadingRules(), o.Context}
+	if o.Kubeconfig == "" && o.Context == "" {
+		overrides := &clientcmd.ConfigOverrides{ClusterDefaults: clientcmd.ClusterDefaults}
+		return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
+	}
+
+	// An explicit selection must resolve on its own. Deferred loading can
+	// substitute the default server or in-cluster credentials for missing data.
+	rules.ExplicitPath = o.Kubeconfig
+	raw, err := rules.Load()
+	if err != nil {
+		return nil, err
+	}
+	return clientcmd.NewNonInteractiveClientConfig(*raw, o.Context, &clientcmd.ConfigOverrides{}, rules).ClientConfig()
+}
+
+func validateKubeconfigUser(auth *clientcmdapi.AuthInfo, server string) error {
+	hasCert := auth.ClientCertificate != "" || len(auth.ClientCertificateData) != 0
+	hasKey := auth.ClientKey != "" || len(auth.ClientKeyData) != 0
+	if err := validateCredentialPairs(hasCert, hasKey, auth.Username, auth.Password); err != nil {
+		return err
+	}
+	if auth.Token != "" && !validBearerToken(auth.Token) {
+		return errors.New("invalid bearer token")
+	}
+	// Without an inline token, clientcmd reads the file while building
+	// the REST config. Reject streams before that first read.
+	if auth.Token == "" && auth.TokenFile != "" {
+		if err := requireRegularTokenFile(auth.TokenFile); err != nil {
+			return err
+		}
+	}
+	// clientcmd omits authentication over plain HTTP.
+	hasCredentials := hasCert || auth.Username != "" || auth.Token != "" || auth.TokenFile != "" ||
+		auth.Exec != nil || auth.AuthProvider != nil
+	if hasCredentials && !rest.IsConfigTransportTLS(rest.Config{Host: server}) {
+		return errors.New("kubeconfig credentials require HTTPS")
+	}
+	return nil
+}
+
+func validateCredentialPairs(hasCert, hasKey bool, username, password string) error {
+	if hasCert != hasKey {
+		return errors.New("provide both a client certificate and key")
+	}
+	if password != "" && username == "" {
+		return errors.New("password authentication requires a username")
+	}
+	return nil
+}
+
+func validBearerToken(token string) bool {
+	return token != "" && !strings.ContainsFunc(token, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+}
+
+func requireRegularTokenFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("expected a regular token file")
+	}
+	return nil
+}
+
+// client-go prefers a refreshed file token even when an inline token
+// was supplied. Check the initial file without disabling later rotation.
+func readTokenFile(path string) (string, error) {
+	if err := requireRegularTokenFile(path); err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	raw := string(data)
+	if !validBearerToken(strings.TrimSpace(raw)) {
+		return "", errors.New("expected one non-empty bearer token in token file")
+	}
+	return raw, nil
+}
+
+// Validate on the private client config before starting observations.
+// File reads share the setup deadline and leave client-go rotation enabled.
+func prepareClientCredentials(cfg *rest.Config) error {
+	// An exec plugin can provide its own pair, but it cannot complete
+	// a partially configured static pair.
+	hasCert := cfg.CertFile != "" || len(cfg.CertData) != 0
+	hasKey := cfg.KeyFile != "" || len(cfg.KeyData) != 0
+	if err := validateCredentialPairs(hasCert, hasKey, cfg.Username, cfg.Password); err != nil {
+		return err
+	}
+	hasCredentials := hasCert || cfg.Username != "" || cfg.BearerToken != "" || cfg.BearerTokenFile != "" ||
+		cfg.ExecProvider != nil || cfg.AuthProvider != nil
+	if hasCredentials && !rest.IsConfigTransportTLS(*cfg) {
+		return errors.New("client credentials require HTTPS")
+	}
+	if path := cfg.BearerTokenFile; path != "" {
+		raw, err := readTokenFile(path)
+		if err != nil {
+			return fmt.Errorf("validate token file: %w", err)
+		}
+		// client-go copies the file verbatim. A previously loaded config
+		// can still contain the old line after the file rotates.
+		if cfg.BearerToken == raw {
+			cfg.BearerToken = strings.TrimSpace(raw)
+		} else if line, ok := strings.CutSuffix(cfg.BearerToken, "\n"); ok {
+			cfg.BearerToken = strings.TrimSuffix(line, "\r")
+			if cfg.BearerToken == "" {
+				return errors.New("invalid empty bearer token")
+			}
+		}
+	}
+	if cfg.BearerToken != "" && !validBearerToken(cfg.BearerToken) {
+		return errors.New("invalid bearer token: expected a single non-empty token without whitespace")
+	}
+	// When both credentials come from files, client-go defers parsing
+	// for rotation. Validate the initial pair without disabling reloads.
+	if cfg.CertFile != "" && cfg.KeyFile != "" &&
+		len(cfg.CertData) == 0 && len(cfg.KeyData) == 0 {
+		if _, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile); err != nil {
+			return fmt.Errorf("load client certificate and key: %w", err)
+		}
+	}
+	return nil
+}
+
+const serverAddressHint = "expected a host, host:port or HTTP(S) URL with a valid port, " +
+	"a canonical path prefix and no query or fragment"
+
+func validServerAddress(host string) bool {
+	// client-go builds its own query and HTTP never sends fragments.
+	if strings.ContainsAny(host, "?#") {
+		return false
+	}
+	if !strings.Contains(host, "://") {
+		// client-go also accepts a bare host or host:port.
+		host = strings.TrimSuffix(host, "/")
+		if strings.ContainsAny(host, "/@") {
+			return false
+		}
+		host = "https://" + host
+	}
+	u, ok := parseHTTPURL(host)
+	if !ok || strings.Contains(u.Path, "//") || u.User != nil && u.Scheme != httpsScheme {
+		return false
+	}
+	if u.Path == "" || u.Path == "/" {
+		return true
+	}
+	// client-go joins request paths to the decoded prefix. Reject paths
+	// that would change on the wire, such as /clusters/east%2Fwest.
+	escaped := u.EscapedPath()
+	if u.RawPath != "" && escaped != u.RawPath {
+		// With literal spaces or Unicode, EscapedPath rebuilds the path
+		// from decoded bytes, losing escapes like %2F. Escape the raw
+		// text instead, retaining the original percent escapes.
+		raw := url.URL{Path: u.RawPath}
+		escaped = strings.ReplaceAll(raw.EscapedPath(), "%25", "%")
+	}
+	prefix := url.URL{Path: path.Clean(u.Path)}
+	return prefix.EscapedPath() == strings.TrimSuffix(escaped, "/")
+}
+
+func connect(ctx context.Context, o Options) (Options, error) {
 	if o.Kubernetes != nil && o.ClusterInventory != nil {
 		return o, nil
 	}
 	cfg := o.Config
 	var err error
 	if cfg == nil {
-		rules := clientcmd.NewDefaultClientConfigLoadingRules()
-		rules.ExplicitPath = o.Kubeconfig
-		overrides := &clientcmd.ConfigOverrides{ClusterDefaults: clientcmd.ClusterDefaults, CurrentContext: o.Context}
-		cfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
+		cfg, err = awaitClientCall(ctx, func() (*rest.Config, error) { return loadKubeconfig(o) })
 		if err != nil {
+			if cause := observationContextError(ctx, err); cause != nil {
+				err = cause
+			}
 			return o, fmt.Errorf("load kubeconfig: %w", err)
 		}
 	}
-	cfg = rest.CopyConfig(cfg)
-	cfg.Timeout = o.Timeout
+	// Validate the original address. client-go treats "https:/" as a
+	// bare host named "https" and substitutes localhost for an empty host.
+	if !validServerAddress(cfg.Host) {
+		if o.Config != nil {
+			return o, errors.New("Options.Config.Host: " + serverAddressHint)
+		}
+		return o, errors.New("default kubeconfig: " + serverAddressHint)
+	}
+	clientConfig := *cfg
+	clientConfig.ExecProvider = cfg.ExecProvider.DeepCopy()
+	clientConfig.AuthProvider = cfg.AuthProvider.DeepCopy()
+	clientConfig.Timeout = o.Timeout
+	if clientConfig.UserAgent == "" {
+		clientConfig.UserAgent = rest.DefaultKubernetesUserAgent()
+	}
+	// client-go skips the exec plugin when static credentials take precedence.
+	useExec := clientConfig.ExecProvider != nil && clientConfig.Username == "" &&
+		clientConfig.BearerToken == "" && clientConfig.BearerTokenFile == "" &&
+		clientConfig.CertFile == "" && len(clientConfig.CertData) == 0
+	needsCredentials := useExec || clientConfig.AuthProvider != nil || clientConfig.BearerTokenFile != ""
+	if needsCredentials {
+		// client-go adds its credential wrappers outside this transport.
+		clientConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return authenticatedTransport{RoundTripper: rt, refreshOnUnauthorized: useExec}
+		})
+	}
+	client, err := awaitClientCall(ctx, func() (*http.Client, error) {
+		if err := prepareClientCredentials(&clientConfig); err != nil {
+			return nil, err
+		}
+		if useExec {
+			// A direct rest.Config bypasses kubeconfig validation. Apply
+			// client-go's exec checks before looking up the command.
+			plugin := clientConfig.ExecProvider
+			if err := clientcmd.Validate(clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{"Options.Config.ExecProvider": {Exec: plugin}},
+			}); err != nil {
+				return nil, err
+			}
+			// client-go cleans the command before running it.
+			if _, err := exec.LookPath(filepath.Clean(plugin.Command)); err != nil {
+				if plugin.InstallHint != "" {
+					err = fmt.Errorf("%w\n%s", err, plugin.InstallHint)
+				}
+				return nil, fmt.Errorf("resolve credential plugin: %w", err)
+			}
+		}
+		return rest.HTTPClientFor(&clientConfig)
+	})
+	if err != nil {
+		if cause := observationContextError(ctx, err); cause != nil {
+			err = cause
+		}
+		return o, fmt.Errorf("initialize HTTP client: %w", err)
+	}
+	if needsCredentials {
+		client.Transport = observationTransport{client.Transport}
+	}
 	if o.Kubernetes == nil {
-		o.Kubernetes, err = kubernetes.NewForConfig(cfg)
+		o.Kubernetes, err = kubernetes.NewForConfigAndClient(&clientConfig, client)
 		if err != nil {
 			return o, err
 		}
 	}
 	if o.ClusterInventory == nil {
-		o.ClusterInventory, err = cpclient.NewForConfig(cfg)
+		o.ClusterInventory, err = cpclient.NewForConfigAndClient(&clientConfig, client)
 		if err != nil {
 			return o, err
 		}
@@ -221,9 +560,116 @@ func connect(o Options) (Options, error) {
 	return o, nil
 }
 
-// DiscoveryInterface has no context parameters. For custom implementations,
-// stop waiting on cancellation; the buffered result lets the call finish later.
-func awaitDiscovery[T any](ctx context.Context, observe func() (T, error)) (T, error) {
+type credentialWaitKey struct{}
+
+// Once authentication completes, let the HTTP transport handle cancellation.
+// A caller can cancel after reading a response but before returning it.
+// Only exec authentication waits for a credential refresh after a 401.
+type authenticatedTransport struct {
+	http.RoundTripper
+	refreshOnUnauthorized bool
+}
+
+func (t authenticatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	waiting, ok := ctx.Value(credentialWaitKey{}).(chan *http.Response)
+	if !ok {
+		return t.RoundTripper.RoundTrip(req)
+	}
+	select {
+	case waiting <- nil:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if t.refreshOnUnauthorized && err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized {
+		// The exec wrapper needs the status to trigger its refresh. Hand the
+		// actual response to the caller, which owns the body even if the
+		// refresh outlives the request.
+		status := *resp
+		status.Header = resp.Header.Clone()
+		status.Body = http.NoBody
+		waiting <- resp
+		return &status, nil
+	}
+	return resp, err
+}
+
+// Read the 401 body while the exec plugin refreshes credentials. Waiting
+// before reading can discard a body delivered separately from the headers.
+type unauthorizedBody struct {
+	io.ReadCloser
+	ctx       context.Context
+	refreshed <-chan struct{}
+}
+
+func (b unauthorizedBody) Close() error {
+	err := b.ReadCloser.Close()
+	// Let client-go finish refreshing credentials before the next request.
+	select {
+	case <-b.refreshed:
+	case <-b.ctx.Done():
+	}
+	return err
+}
+
+// A credential plugin can block before the request reaches the network.
+// Stop waiting at the request deadline even if the plugin ignores cancellation.
+type observationTransport struct{ http.RoundTripper }
+
+func (t observationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Observations only issue bodyless GETs. Give authentication its own
+	// copy of the headers because it may add credentials after we return.
+	waiting := make(chan *http.Response)
+	request := req.Clone(context.WithValue(ctx, credentialWaitKey{}, waiting))
+	type result struct {
+		response *http.Response
+		err      error
+	}
+	done := make(chan result)
+	abandoned := make(chan struct{})
+	defer close(abandoned)
+	refreshed := make(chan struct{})
+	go func() {
+		defer close(refreshed)
+		resp, err := t.RoundTripper.RoundTrip(request)
+		select {
+		case done <- result{resp, err}:
+		case <-abandoned:
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}()
+	canceled := ctx.Done()
+	for {
+		select {
+		case r := <-done:
+			return r.response, r.err
+		case <-canceled:
+			return nil, ctx.Err()
+		case rejected := <-waiting:
+			if rejected == nil {
+				// Credentials are ready. Let the transport finish its request.
+				canceled = nil
+				continue
+			}
+			if rejected.Body == nil {
+				rejected.Body = http.NoBody
+			}
+			rejected.Body = unauthorizedBody{rejected.Body, ctx, refreshed}
+			return rejected, nil
+		}
+	}
+}
+
+// Loading configuration, initializing transports and discovery methods lack
+// a context parameter. They can finish after the caller stops waiting.
+func awaitClientCall[T any](ctx context.Context, observe func() (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -239,7 +685,13 @@ func awaitDiscovery[T any](ctx context.Context, observe func() (T, error)) (T, e
 	}()
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		// A result already delivered to the buffer is still an observation.
+		select {
+		case r := <-done:
+			return r.value, r.err
+		default:
+			return zero, ctx.Err()
+		}
 	case r := <-done:
 		return r.value, r.err
 	}
@@ -259,24 +711,39 @@ func serverVersion(ctx context.Context, d discovery.DiscoveryInterface) (*versio
 		}
 		return &info, nil
 	}
-	return awaitDiscovery(ctx, d.ServerVersion)
+	return awaitClientCall(ctx, d.ServerVersion)
 }
 
-func serverResources(ctx context.Context, d discovery.DiscoveryInterface) (*metav1.APIResourceList, error) {
-	if client, ok := d.(*discovery.DiscoveryClient); ok {
-		resources := &metav1.APIResourceList{GroupVersion: cp.GroupVersion.String()}
-		err := client.RESTClient().Get().AbsPath("/apis/" + cp.GroupVersion.String()).Do(ctx).Into(resources)
-		return resources, err
+func discoverResource(ctx context.Context, o Options, checks map[string]bool, r servedResource) discovered {
+	if !checks[r.availabilityCheck] && !checks[r.namespacedCheck] {
+		return discovered{}
 	}
-	return awaitDiscovery(ctx, func() (*metav1.APIResourceList, error) {
-		return d.ServerResourcesForGroupVersion(cp.GroupVersion.String())
+	d := o.Kubernetes.Discovery()
+	var resources *metav1.APIResourceList
+	var err error
+	if client, ok := d.(*discovery.DiscoveryClient); ok {
+		resources = &metav1.APIResourceList{GroupVersion: cp.GroupVersion.String()}
+		err = client.RESTClient().Get().AbsPath("/apis/" + cp.GroupVersion.String()).Do(ctx).Into(resources)
+	} else {
+		resources, err = awaitClientCall(ctx, func() (*metav1.APIResourceList, error) {
+			return d.ServerResourcesForGroupVersion(cp.GroupVersion.String())
+		})
+	}
+	// net/http can return the caller's cancellation cause. A NotFound
+	// in that cause is unrelated to discovery. An independent 404 in
+	// the same error still proves that the API is missing.
+	missing := anyRequestError(err, context.Cause(ctx), func(e error) bool {
+		_, status := e.(apierrors.APIStatus)
+		return status && apierrors.IsNotFound(e)
 	})
+	return discovered{resources: resources, apiError: err, groupNotFound: missing}
 }
 
 // Run observes one profile. On invalid selection or shared options it
 // returns check diagnostics without a writable profile name or API.
 // Use RunAll to select multiple profiles.
-// Run never registers clusters, writes resources, modifies Options, or retries.
+// Run never registers clusters, writes resources, or modifies Options.
+// It observes once. Client-go may retry individual requests.
 func Run(ctx context.Context, options Options) (ConformanceReport, error) {
 	o := defaults(options)
 	selected, err := selectProfiles(o)
@@ -291,7 +758,16 @@ func Run(ctx context.Context, options Options) (ConformanceReport, error) {
 			defer cancel()
 			p := runs[0]
 			if len(p.checks) > 0 {
-				err = p.validateEnvironment(p.environment(o))
+				o, err = connect(ctx, o)
+				if err == nil {
+					err = observationContextError(ctx, ctx.Err())
+				}
+				if err != nil {
+					// A profile-specific error must not hide an invalid connection.
+					p.name, p.api = "", ""
+				} else {
+					err = p.validateRunEnvironment(o)
+				}
 			}
 			return run(ctx, o, p, err)
 		}
@@ -325,6 +801,15 @@ type profileRun struct {
 	checks map[string]bool
 }
 
+func (p profileRun) validateRunEnvironment(o Options) error {
+	err := p.validateEnvironment(p.environment(o))
+	if errors.Is(err, errMissingDecisionNamespace) {
+		return errors.New("decision-namespace is required: set Options.DecisionNamespace or pass --decision-namespace. " +
+			"In TestMain, call RegisterPlacementDecisionFlags() before parsing flags or calling m.Run()")
+	}
+	return err
+}
+
 func selectChecks(o Options, selected []profile) ([]profileRun, error) {
 	if err := validateOptions(o, selected); err != nil {
 		return nil, err
@@ -346,10 +831,10 @@ func selectChecks(o Options, selected []profile) ([]profileRun, error) {
 			}
 		}
 		if len(checks) > 0 && p.api == PlacementDecisionAPI {
-			if o.unreadableSchedulerName && o.SchedulerName == "" {
+			if o.schedulerNameFlag.invalid && o.SchedulerName == "" {
 				return nil, errors.New("cannot read --scheduler-name: register flags before parsing, even if omitted")
 			}
-			if o.unreadableDecisionNamespace && o.DecisionNamespace == "" {
+			if o.decisionNamespaceFlag.invalid && o.DecisionNamespace == "" {
 				return nil, errors.New("cannot read --decision-namespace: register flags before parsing, even if omitted")
 			}
 		}
@@ -358,8 +843,9 @@ func selectChecks(o Options, selected []profile) ([]profileRun, error) {
 	return runs, nil
 }
 
-// RunAll returns one report per matching profile. Check the entire selection
-// before observing any profile so input errors cannot replace earlier reports.
+// RunAll returns one report per matching profile once observation begins.
+// It returns nil and an error for invalid inputs, client setup failures,
+// or cancellation before observation starts.
 func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 	o := defaults(options)
 	selected, err := selectProfiles(o)
@@ -378,19 +864,21 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 		return nil, errors.New("no checks selected")
 	}
 	for _, p := range runs {
-		if err := p.validateEnvironment(p.environment(o)); err != nil {
+		if err := p.validateRunEnvironment(o); err != nil {
 			return nil, fmt.Errorf("%s: %w", p.name, err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	// Resolve the connection once. A bad kubeconfig or context must not
-	// produce writable reports. Preserve diagnostics for a canceled run.
-	if ctx.Err() == nil {
-		o, err = connect(o)
-		if err != nil {
-			return nil, err
-		}
+	// A connection that could not be initialized must not produce writable reports.
+	o, err = connect(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	// Cancellation before observation is a setup failure even with injected
+	// clients. Once observation starts, keep diagnostics for every profile.
+	if err := observationContextError(ctx, ctx.Err()); err != nil {
+		return nil, err
 	}
 	reports := make([]ConformanceReport, 0, len(runs))
 	errs := make([]error, 0, len(runs))
@@ -445,13 +933,7 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 		fillAll(Skipped, excludedByFilter)
 		return abort(errors.New("no checks selected"))
 	}
-	if err := ctx.Err(); err != nil {
-		return failSetup(err)
-	}
-	o, err := connect(o)
-	if err != nil {
-		// Shared connection errors must not produce a writable Run report.
-		report.Profiles[0].Name, report.Profiles[0].API = "", ""
+	if err := observationContextError(ctx, ctx.Err()); err != nil {
 		return failSetup(err)
 	}
 	d := o.Kubernetes.Discovery()
@@ -582,10 +1064,13 @@ func observeClusterProfiles(
 		return nil, err
 	}
 	s := snapshot{expected: o.ExpectedClusters}
-	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
-	if s.apiError != nil {
-		s.profileError = s.apiError
-	} else if len(checks) != 1 || !checks[CheckNamespaced] {
+	s.discovered = discoverResource(ctx, o, checks, clusterProfileResource)
+	s.profileError = s.apiError
+	needsList := len(checks) != 1 || !checks[CheckNamespaced]
+	if s.apiError == nil && needsList {
+		s.profileError = ctx.Err()
+	}
+	if s.profileError == nil && needsList {
 		var list *cp.ClusterProfileList
 		list, s.profileError = o.ClusterInventory.ApisV1alpha2().ClusterProfiles(o.Namespace).List(ctx, metav1.ListOptions{})
 		if s.profileError == nil {
@@ -659,6 +1144,8 @@ type csvFlag struct {
 	requireValue bool
 }
 
+func (csvFlag) Type() string { return "csv" }
+
 func (v csvFlag) String() string {
 	if v.target == nil {
 		return ""
@@ -687,6 +1174,7 @@ func (v csvFlag) Set(s string) error {
 type stringFlag struct {
 	standalone *flag.FlagSet
 	target     *string
+	state      *sharedFlagState
 	nonBlank   bool
 }
 
@@ -714,8 +1202,15 @@ func (v *stringFlag) Set(s string) error {
 	if err := v.validate(s); err != nil {
 		return err
 	}
-	*v.target = s
+	v.assign(s)
 	return nil
+}
+
+func (v *stringFlag) assign(value string) {
+	*v.target = value
+	if v.state != nil {
+		*v.state = sharedFlagState{explicitEmpty: value == ""}
+	}
 }
 
 // A flag may hide its value in help text but expose it through Get.
@@ -750,7 +1245,6 @@ type sharedStringFlag struct {
 	stringFlag
 	owner    flag.Value
 	argument *string
-	invalid  *bool
 }
 
 func (v *sharedStringFlag) String() string {
@@ -799,31 +1293,28 @@ func (v *sharedStringFlag) Set(s string) error {
 		if !ok || v.nonBlank && strings.TrimSpace(value) == "" {
 			return errors.New("cannot read parsed flag value")
 		}
-		*v.target = value
-		if v.invalid != nil {
-			*v.invalid = false
-		}
+		v.assign(value)
 	}
 	return nil
 }
 
-// Share caller-owned flags without losing their defaults, type or callbacks.
-// Explicit arguments take precedence over Options, then the owner's default.
-func (o *Options) bindString(fs *flag.FlagSet, name, usage string, target *string) {
+// Wrap the owner's flag.Value to capture arguments while forwarding Set,
+// flag.Getter and pflag Type. The concrete value type changes.
+func (s *sharedFlagState) bind(fs *flag.FlagSet, name, usage string, target *string) {
+	// Explicit arguments take precedence over Options, then the current
+	// owner's default. Read that default before changing the target:
+	// the owner's StringVar may point to the same field.
+	keepEmpty := *target == "" && s.explicitEmpty
+	hasOption := keepEmpty || *target != "" && *target != s.inherited
+	*s = sharedFlagState{explicitEmpty: keepEmpty}
+	binding := stringFlag{target: target, nonBlank: name == kubeconfigFlag, state: s}
 	f := fs.Lookup(name)
-	valueFlag := stringFlag{target: target, nonBlank: name == kubeconfigFlag}
 	if f == nil {
-		fs.Var(&valueFlag, name, usage)
+		if !hasOption {
+			*target = ""
+		}
+		fs.Var(&binding, name, usage)
 		return
-	}
-	shared := &sharedStringFlag{owner: f.Value, stringFlag: valueFlag}
-	switch name {
-	case kubeconfigFlag:
-		shared.invalid = &o.invalidKubeconfigFlag
-	case schedulerNameFlag:
-		shared.invalid = &o.unreadableSchedulerName
-	case decisionNamespaceFlag:
-		shared.invalid = &o.unreadableDecisionNamespace
 	}
 	value, readable := readStringFlag(f.Value)
 	// pflag calls Value.Set without recording a Go flag visit. After
@@ -831,19 +1322,19 @@ func (o *Options) bindString(fs *flag.FlagSet, name, usage string, target *strin
 	// Do not guess if that would choose a different path or selector.
 	visited := false
 	fs.Visit(func(other *flag.Flag) { visited = visited || other == f })
-	if fs.Parsed() && !visited && f.Value.String() == f.DefValue && *target != "" && *target != value {
+	if fs.Parsed() && !visited && f.Value.String() == f.DefValue && hasOption && *target != value {
 		value, readable = "", false
 	}
 	// AddGoFlag can set one value without parsing or visiting the Go set.
 	if visited || fs.Parsed() || f.Value.String() != f.DefValue {
 		*target = value
-		if shared.invalid != nil {
-			*shared.invalid = !readable || shared.nonBlank && strings.TrimSpace(value) == ""
-		}
-	} else if *target == "" {
+		s.invalid = !readable || binding.nonBlank && strings.TrimSpace(value) == ""
+		s.explicitEmpty = !s.invalid && value == ""
+	} else if !hasOption {
 		*target = value
+		s.inherited = value
 	}
-	f.Value = shared
+	f.Value = &sharedStringFlag{stringFlag: binding, owner: f.Value}
 }
 
 type timeoutFlag time.Duration
@@ -870,8 +1361,8 @@ func (v *timeoutFlag) Set(s string) error {
 // receives only the value. Set such literals directly on Options.
 func RegisterFlags(fs *flag.FlagSet, o *Options) {
 	registerSharedFlags(fs, o)
-	o.bindString(fs, decisionNamespaceFlag, decisionNamespaceUsage, &o.DecisionNamespace)
-	o.bindString(fs, schedulerNameFlag, schedulerNameUsage, &o.SchedulerName)
+	o.decisionNamespaceFlag.bind(fs, decisionNamespaceFlag, decisionNamespaceUsage, &o.DecisionNamespace)
+	o.schedulerNameFlag.bind(fs, schedulerNameFlag, schedulerNameUsage, &o.SchedulerName)
 	// TestConformance can distinguish inline values using the original
 	// arguments. A standalone parser may not even be reading os.Args.
 	fs.VisitAll(func(f *flag.Flag) {
@@ -888,11 +1379,7 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 
 func registerSharedFlags(fs *flag.FlagSet, o *Options) {
 	*o = defaults(*o)
-	// Only the current flag set can report which arguments were supplied.
-	o.invalidKubeconfigFlag = false
-	o.unreadableSchedulerName = false
-	o.unreadableDecisionNamespace = false
-	o.bindString(fs, kubeconfigFlag, "kubeconfig `path` for the inventory cluster", &o.Kubeconfig)
+	o.kubeconfigFlag.bind(fs, kubeconfigFlag, "kubeconfig `path` for the inventory cluster", &o.Kubeconfig)
 	fs.Var(&stringFlag{target: &o.Context, nonBlank: true}, "context", "kubeconfig context `name`")
 	fs.Var(&stringFlag{target: &o.Namespace}, "namespace", "inventory namespace")
 	fs.Var(&stringFlag{target: &o.ClusterManager}, "cluster-manager",
@@ -1031,9 +1518,9 @@ func commandLineOptions(fs *flag.FlagSet, o Options) Options {
 		*target = value
 		*unreadable = !readable
 	}
-	readSharedFlag(kubeconfigFlag, &o.Kubeconfig, &o.invalidKubeconfigFlag)
-	readSharedFlag(decisionNamespaceFlag, &o.DecisionNamespace, &o.unreadableDecisionNamespace)
-	readSharedFlag(schedulerNameFlag, &o.SchedulerName, &o.unreadableSchedulerName)
+	readSharedFlag(kubeconfigFlag, &o.Kubeconfig, &o.kubeconfigFlag.invalid)
+	readSharedFlag(decisionNamespaceFlag, &o.DecisionNamespace, &o.decisionNamespaceFlag.invalid)
+	readSharedFlag(schedulerNameFlag, &o.SchedulerName, &o.schedulerNameFlag.invalid)
 	if f := fs.Lookup("ginkgo.label-filter"); f != nil && f.Value.String() != "" {
 		if o.TestFilter == "" {
 			o.TestFilter = f.Value.String()

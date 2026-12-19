@@ -204,6 +204,8 @@ type ConformanceReport struct {
 
 // Options scopes an observation run. Injected clients allow downstream runners
 // to reuse their connection; neither client is used to mutate resources.
+// Supply Config or Kubeconfig/Context to build missing clients. Leave all
+// three unset when supplying both clients.
 // Each selected profile gets its own report, so selecting more than one
 // requires ReportPerAPI.
 type Options struct {
@@ -229,12 +231,17 @@ type Options struct {
 	Kubernetes        kubernetes.Interface
 	ClusterInventory  cpclient.Interface
 
-	// An explicit flag may be empty or owned by an already parsed callback.
-	// Neither case should select the default cluster.
-	invalidKubeconfigFlag bool
-	// A previously set callback may have lost its scheduler filter.
-	unreadableSchedulerName     bool
-	unreadableDecisionNamespace bool
+	kubeconfigFlag        sharedFlagState
+	decisionNamespaceFlag sharedFlagState
+	schedulerNameFlag     sharedFlagState
+}
+
+// A shared flag's default belongs to one flag set. An explicit selection,
+// including a cleared scheduler filter, stays with the options.
+type sharedFlagState struct {
+	inherited     string
+	explicitEmpty bool
+	invalid       bool
 }
 
 // profile holds what differs between conformance profiles. The runner, report

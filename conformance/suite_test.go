@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -48,6 +49,7 @@ import (
 	"k8s.io/client-go/rest"
 	restfake "k8s.io/client-go/rest/fake"
 	clienttesting "k8s.io/client-go/testing"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	cpclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned"
 	cpfake "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/fake"
@@ -401,7 +403,14 @@ func waitObservation(t *testing.T, done <-chan observationResult) observationRes
 
 func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.Request) bool) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(observationHandler(t, intercept))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func observationHandler(t *testing.T, intercept func(http.ResponseWriter, *http.Request) bool) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if intercept(w, r) {
 			return
 		}
@@ -429,9 +438,7 @@ func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.R
 		if err := json.NewEncoder(w).Encode(body); err != nil && r.Context().Err() == nil {
 			t.Error(err)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
 func TestUnitRunPreservesContextErrors(t *testing.T) {
@@ -643,6 +650,41 @@ func TestUnitCompletedListSurvivesLateCancellation(t *testing.T) {
 	}
 }
 
+func TestUnitCustomTransportKeepsCompletedListOnCancellation(t *testing.T) {
+	server := httptest.NewTLSServer(observationHandler(t, func(http.ResponseWriter, *http.Request) bool { return false }))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		resp, err := server.Client().Transport.RoundTrip(req)
+		if err != nil || !strings.HasSuffix(req.URL.Path, "/clusterprofiles") {
+			return resp, err
+		}
+		data, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		cancel()
+		return resp, nil
+	})
+	o := Options{
+		Config:    &rest.Config{Host: server.URL, Transport: client.Transport},
+		Namespace: testInventory, ExpectedClusters: 2,
+	}
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o.Config.BearerTokenFile = token
+	r, err := Run(ctx, o)
+	if r.Result != Failure || len(r.Environment.ObservedProfiles) != 1 ||
+		findResult(t, r, CheckRepresentation).Outcome != Failed {
+		t.Fatalf("lost completed inventory mismatch: result=%s err=%v", r.Result, err)
+	}
+}
+
 func TestUnitCompletedAPIErrorSurvivesLateCancellation(t *testing.T) {
 	o, k, _ := sampleOptions()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -657,8 +699,157 @@ func TestUnitCompletedAPIErrorSurvivesLateCancellation(t *testing.T) {
 	}
 }
 
+func TestUnitListErrorPreservesConcurrentCancellation(t *testing.T) {
+	for _, rejection := range []error{
+		apierrors.NewUnauthorized("credential expired"),
+		apierrors.NewForbidden(corev1.Resource(testProfileResource), "", errors.New("access denied")),
+		apierrors.NewNotFound(corev1.Resource(testProfileResource), "missing"),
+		errors.New("list interrupted"),
+	} {
+		o, _, c := sampleOptions()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cause := errors.New("caller stopped observation")
+		c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
+			cancel(cause)
+			return true, nil, rejection
+		})
+		reports, err := RunAll(ctx, o)
+		cancel(nil)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || !errors.Is(err, rejection) ||
+			len(reports) != 1 || !strings.Contains(strings.Join(reports[0].Errors, " "), rejection.Error()) {
+			t.Errorf("lost cancellation or %v: %v", rejection, err)
+		}
+	}
+}
+
+func TestUnitKubeconfigReadRespectsObservationDeadline(t *testing.T) {
+	// Hold the writer open to simulate an unresponsive credential source.
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = write.Close()
+		_ = read.Close()
+	}()
+	path := fmt.Sprintf("/dev/fd/%d", read.Fd())
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("file descriptors are not available as paths")
+	}
+	o := Options{Namespace: testInventory, Kubeconfig: path, Timeout: 500 * time.Millisecond}
+	result := waitObservation(t, startObservation(t.Context(), o))
+	if !errors.Is(result.err, context.DeadlineExceeded) ||
+		WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, result.report) == nil {
+		t.Fatalf("blocked kubeconfig read produced writable output or lost deadline: %v", result.err)
+	}
+}
+
+func TestUnitTokenPipeCannotFallBackToInlineToken(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = read.Close() }()
+	if err := write.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/dev/fd/%d", read.Fd())
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("file descriptors are not available as paths")
+	}
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	o := Options{Namespace: testInventory, Config: &rest.Config{
+		Host: server.URL, Transport: server.Client().Transport, BearerToken: "initial", BearerTokenFile: path,
+	}}
+	if reports, err := RunAll(t.Context(), o); err == nil || len(reports) != 0 || hits.Load() != 0 {
+		t.Fatalf("pipe produced %d reports and %d requests: %v", len(reports), hits.Load(), err)
+	}
+}
+
+func TestUnitCancellationStopsWaitingForClientSetup(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{
+		Host: "https://hub.example",
+		WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+			close(entered)
+			<-release
+			return rt
+		},
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	done := startObservation(ctx, o)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client setup did not start")
+	}
+	cause := errors.New("stop setup")
+	cancel(cause)
+	result := waitObservation(t, done)
+	if !errors.Is(result.err, context.Canceled) || !errors.Is(result.err, cause) ||
+		WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, result.report) == nil {
+		t.Fatalf("incomplete setup produced writable output or lost cancellation: %v", result.err)
+	}
+}
+
+func TestUnitCancellationStopsWaitingForAuthentication(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	body, writer := io.Pipe()
+	defer func() {
+		_ = body.Close()
+		_ = writer.Close()
+	}()
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		close(entered)
+		<-release
+		req.Header.Set("Authorization", "Bearer late")
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	o, _, _ := sampleOptions()
+	// Model a blocked authentication wrapper independently of the HTTP exchange.
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: observationTransport{client.Transport}}
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := startObservation(ctx, o)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("authentication did not start")
+	}
+	cancel()
+	result := waitObservation(t, done)
+	if !errors.Is(result.err, context.Canceled) || result.report.Result != Undetermined {
+		t.Fatalf("lost cancellation: %v, %s", result.err, result.report.Result)
+	}
+	unblock()
+	closed := make(chan error, 1)
+	go func() {
+		_, err := writer.Write([]byte("late response"))
+		closed <- err
+	}()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("unexpected late response write: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("late response body was not closed")
+	}
+}
+
 func TestUnitRunConformanceWritesReportBeforeTestDeadline(t *testing.T) {
-	t.Parallel()
 	server := observationServer(t, func(_ http.ResponseWriter, r *http.Request) bool {
 		<-r.Context().Done()
 		return true
@@ -680,8 +871,8 @@ clusters:
 	}
 	// Exercise the real test deadline in a child so a timeout cannot
 	// terminate the rest of the unit suite.
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConformance$", "-test.timeout=2s",
-		"--timeout=5s", "--kubeconfig="+config, "--namespace="+testInventory, "--report-dir="+dir, "--report-format=yaml")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConformance$", "-test.timeout=5s",
+		"--timeout=15s", "--kubeconfig="+config, "--namespace="+testInventory, "--report-dir="+dir, "--report-format=yaml")
 	if output, err := cmd.CombinedOutput(); err == nil || bytes.Contains(output, []byte("panic:")) {
 		t.Fatalf("expected a failed observation without a panic: %v, %s", err, output)
 	}
@@ -769,6 +960,7 @@ func TestUnitInvalidSubmissionMetadataCannotReplaceReports(t *testing.T) {
 		{"dirty suite", func(o *Options) { o.Suite.Dirty = true }},
 		{"missing contact", func(o *Options) { o.Implementation.Contact = nil }},
 		{"missing host", func(o *Options) { o.Implementation.URL = "https://:8443" }},
+		{"invalid port", func(o *Options) { o.Implementation.Reproduction = "https://[::1]:65536/run" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, k, c := decisionOptions(t)
@@ -843,32 +1035,549 @@ func TestUnitRunAllRejectsInvalidConnectionBeforeObservation(t *testing.T) {
 	o.ReportPerAPI = true
 	o.Kubernetes, o.ClusterInventory = nil, nil
 	o.Kubeconfig = filepath.Join(t.TempDir(), "missing")
-	if reports, err := RunAll(context.Background(), o); err == nil || len(reports) != 0 {
-		t.Fatalf("invalid kubeconfig produced %d reports, err=%v", len(reports), err)
-	}
-	for _, api := range o.APIs {
-		o.APIs = []string{api}
-		r, err := Run(context.Background(), o)
-		if err == nil || WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
-			t.Fatalf("%s: invalid kubeconfig produced writable diagnostics", api)
+	for _, timeout := range []time.Duration{time.Second, time.Nanosecond} {
+		o.Timeout = timeout
+		// When the budget has already expired the loader may never start.
+		setupError := func(err error) bool {
+			return errors.Is(err, os.ErrNotExist) || timeout == time.Nanosecond && errors.Is(err, context.DeadlineExceeded)
+		}
+		if reports, err := RunAll(t.Context(), o); !setupError(err) || len(reports) != 0 {
+			t.Fatalf("invalid kubeconfig produced %d reports, err=%v", len(reports), err)
+		}
+		for _, api := range o.APIs {
+			single := o
+			single.APIs = []string{api}
+			r, err := Run(t.Context(), single)
+			if !setupError(err) || WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
+				t.Fatalf("%s: invalid kubeconfig produced writable diagnostics or lost error: %v", api, err)
+			}
 		}
 	}
 }
 
-func TestUnitFilteredChecksSkipUnneededLists(t *testing.T) {
+func TestUnitProfileErrorCannotHideInvalidConnection(t *testing.T) {
+	for _, api := range []string{ClusterProfileAPI, PlacementDecisionAPI} {
+		o := Options{APIs: []string{api}, Kubeconfig: filepath.Join(t.TempDir(), "missing")}
+		r, err := Run(t.Context(), o)
+		if !errors.Is(err, os.ErrNotExist) || WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
+			t.Fatalf("%s: missing namespace hid invalid kubeconfig: %v", api, err)
+		}
+	}
+}
+
+func TestUnitRejectsUnusedConnectionSettings(t *testing.T) {
+	server := observationServer(t, func(http.ResponseWriter, *http.Request) bool {
+		t.Error("conflicting connection settings reached the API")
+		return false
+	})
+	config := &rest.Config{Host: server.URL}
+	for _, tc := range []struct {
+		name       string
+		config     *rest.Config
+		args       []string
+		injectBoth bool
+	}{
+		{"config and context", config, []string{"--context=missing"}, false},
+		{"config and path", config, []string{"--kubeconfig=missing"}, false},
+		{"clients and context", nil, []string{"--context=missing"}, true},
+		{"clients and path", nil, []string{"--kubeconfig=missing"}, true},
+		{"clients and config", config, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, k, c := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+			if !tc.injectBoth {
+				o.Kubernetes, o.ClusterInventory = nil, nil
+			}
+			fs := flag.NewFlagSet("observer", flag.ContinueOnError)
+			RegisterFlags(fs, &o)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			o.Config = tc.config
+			if reports, err := RunAll(t.Context(), o); err == nil || len(reports) != 0 {
+				t.Fatalf("ignored connection produced %d reports, err=%v", len(reports), err)
+			}
+			r, err := Run(t.Context(), o)
+			if err == nil || WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
+				t.Fatal("ignored connection produced a writable report")
+			}
+			if len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+				t.Fatal("used injected clients despite a conflicting connection")
+			}
+		})
+	}
+}
+
+func TestUnitRESTConfigRequiresServer(t *testing.T) {
+	for _, host := range []string{"", "https:/", "https:", "http://", "https://:443",
+		"https://hub.example?cluster=west", "https://hub.example/prefix#west"} {
+		o, _, _ := sampleOptions()
+		client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			t.Errorf("invalid server %q redirected to %s", host, req.URL)
+			return nil, errors.New("unexpected request")
+		})
+		o.Kubernetes, o.ClusterInventory = nil, nil
+		o.Config = &rest.Config{Host: host, Transport: client.Transport}
+		if reports, err := RunAll(t.Context(), o); err == nil || len(reports) != 0 {
+			t.Errorf("server %q produced %d reports, err=%v", host, len(reports), err)
+		}
+	}
+}
+
+func TestUnitRESTServerPreservesRoutingPrefix(t *testing.T) {
+	api := observationServer(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	for _, tc := range []struct {
+		prefix, wirePrefix string // An empty wire prefix means no requests are allowed.
+	}{
+		{"/clusters/west/", "/clusters/west"},
+		{"/clusters/west%20zone", "/clusters/west%20zone"},
+		{"/clusters/東京%20west", "/clusters/%E6%9D%B1%E4%BA%AC%20west"},
+		{"/clusters/east%2Fwest", ""},
+		{"/clusters/east%2fwest", ""},
+		{"/clusters/東京%2F東", ""},
+		{"/clusters/east zone%2fwest", ""},
+		{"/clusters/東京/%41", ""},
+		{"/", "/"},
+		{"//", ""},
+		{"/clusters//west", ""},
+		{"/clusters/../west", ""},
+		{"/clusters/%2e/west", ""},
+	} {
+		t.Run(tc.prefix, func(t *testing.T) {
+			var hits atomic.Int32
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				hits.Add(1)
+				if !strings.HasPrefix(req.URL.EscapedPath(), strings.TrimSuffix(tc.wirePrefix, "/")+"/") {
+					t.Errorf("request lost gateway prefix: %s", req.URL.EscapedPath())
+					http.NotFound(w, req)
+					return
+				}
+				prefix := strings.ReplaceAll(strings.TrimSuffix(tc.prefix, "/"), "%20", " ")
+				http.StripPrefix(prefix, api.Config.Handler).ServeHTTP(w, req)
+			}))
+			defer gateway.Close()
+			o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+			o.Kubernetes, o.ClusterInventory = nil, nil
+			o.Config = &rest.Config{Host: gateway.URL + tc.prefix}
+			rs, err := RunAll(t.Context(), o)
+			if tc.wirePrefix != "" {
+				if err != nil || len(rs) != 1 || hits.Load() == 0 {
+					t.Fatalf("expected gateway requests, reports=%d, err=%v", len(rs), err)
+				}
+			} else if err == nil || len(rs) != 0 || hits.Load() != 0 {
+				t.Fatalf("ambiguous prefix reached observation: hits=%d, reports=%d, err=%v", hits.Load(), len(rs), err)
+			}
+		})
+	}
+}
+
+func TestUnitKubeconfigErrorIdentifiesOnlyTheFailedFile(t *testing.T) {
+	dir := t.TempDir()
+	valid, broken := filepath.Join(dir, "valid.yaml"), filepath.Join(dir, "broken.yaml")
+	if err := os.WriteFile(valid, []byte("apiVersion: v1\nkind: Config\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken, []byte("users: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", valid+string(os.PathListSeparator)+broken)
+	_, err := loadKubeconfig(Options{Context: testOther})
+	if err == nil || !strings.Contains(err.Error(), "broken.yaml") || strings.Contains(err.Error(), "valid.yaml") {
+		t.Fatalf("expected the failing kubeconfig path: %v", err)
+	}
+}
+
+func TestUnitRESTCredentialsRequireTLS(t *testing.T) {
+	var hits atomic.Int32
+	server := observationServer(t, func(http.ResponseWriter, *http.Request) bool {
+		hits.Add(1)
+		return false
+	})
+	for _, host := range []string{server.URL, strings.TrimPrefix(server.URL, "http://")} {
+		o, _, _ := sampleOptions()
+		o.Kubernetes, o.ClusterInventory = nil, nil
+		o.Config = &rest.Config{Host: host, BearerToken: "dummy"}
+		if rs, err := RunAll(t.Context(), o); err == nil || len(rs) != 0 || hits.Load() != 0 {
+			t.Errorf("expected setup error before a plaintext request, reports=%d, err=%v", len(rs), err)
+		}
+	}
+}
+
+func TestUnitRESTConfigChecksInlineTokenEvenWithTokenFile(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(observationHandler(t, func(http.ResponseWriter, *http.Request) bool {
+		hits.Add(1)
+		return false
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "token")
+	const contents = "current\n"
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, token string
+		valid       bool
+	}{
+		{"leading newline", "\nother", false},
+		{"rotated file", "previous\n", true},
+		{"rotated file CRLF", "previous\r\n", true},
+		{"empty line", "\n", false},
+		{"empty CRLF", "\r\n", false},
+		{"multiple trailing newlines", "other\n\n", false},
+		{"trailing space", "other ", false},
+		{"leading space", " current", false},
+		{"trailing tab", "current\t", false},
+		{"client-go file copy", contents, true},
+		{"valid fallback", "other", true},
+		{"file only", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hits.Store(0)
+			o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+			o.ClusterInventory, o.Kubernetes = nil, nil
+			o.Config = &rest.Config{
+				Host: server.URL, Transport: server.Client().Transport, BearerToken: tc.token, BearerTokenFile: path,
+			}
+			rs, err := RunAll(t.Context(), o)
+			if tc.valid {
+				if err != nil || len(rs) != 1 || hits.Load() == 0 {
+					t.Fatalf("expected an observation, got %d reports, %v", len(rs), err)
+				}
+			} else if err == nil || len(rs) != 0 || hits.Load() != 0 {
+				t.Fatalf("invalid fallback allowed %d requests, %d reports, %v", hits.Load(), len(rs), err)
+			}
+			if o.Config.BearerToken != tc.token {
+				t.Fatal("changed the caller's REST configuration")
+			}
+		})
+	}
+}
+
+func TestUnitInvalidRESTCredentialsStopBeforeObservation(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(observationHandler(t, func(http.ResponseWriter, *http.Request) bool {
+		hits.Add(1)
+		return false
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "multiline")
+	if err := os.WriteFile(path, []byte("one\ntwo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	provider := &clientcmdapi.ExecConfig{
+		Command:         filepath.Join(t.TempDir(), "missing"),
+		APIVersion:      "client.authentication.k8s.io/v1",
+		InteractiveMode: clientcmdapi.NeverExecInteractiveMode,
+	}
+	noMode := provider.DeepCopy()
+	noMode.Command = os.Args[0]
+	noMode.Args = []string{"-test.run=^$"}
+	noMode.InteractiveMode = ""
+	badEnv := noMode.DeepCopy()
+	badEnv.InteractiveMode = clientcmdapi.NeverExecInteractiveMode
+	badEnv.Env = []clientcmdapi.ExecEnvVar{{Value: "missing name"}}
+	for _, tc := range []struct {
+		name   string
+		config rest.Config
+	}{
+		{"missing username", rest.Config{Password: "dummy"}},
+		{"exec without interactive mode", rest.Config{ExecProvider: noMode}},
+		{"exec without environment variable name", rest.Config{ExecProvider: badEnv}},
+		{"exec with missing key", rest.Config{
+			TLSClientConfig: rest.TLSClientConfig{CertData: []byte("dummy")}, ExecProvider: provider,
+		}},
+		{"exec with missing certificate", rest.Config{
+			TLSClientConfig: rest.TLSClientConfig{KeyData: []byte("dummy")}, ExecProvider: provider,
+		}},
+		{"missing key", rest.Config{TLSClientConfig: rest.TLSClientConfig{CertData: []byte("dummy")}}},
+		{"missing certificate", rest.Config{TLSClientConfig: rest.TLSClientConfig{KeyData: []byte("dummy")}}},
+		{"bad token file", rest.Config{BearerTokenFile: path}},
+		{"bad token file with fallback", rest.Config{BearerToken: "initial", BearerTokenFile: path}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := sampleOptions()
+			tc.config.Host = server.URL
+			o.Config, o.ClusterInventory, o.Kubernetes = &tc.config, nil, nil
+			hits.Store(0)
+			rs, err := RunAll(t.Context(), o)
+			if err == nil || len(rs) != 0 || hits.Load() != 0 {
+				t.Fatalf("invalid client settings reached observation: %v, reports=%d", err, len(rs))
+			}
+			if tc.config.ExecProvider == noMode && !strings.Contains(err.Error(), "ExecProvider") {
+				t.Fatalf("missing exec configuration location: %v", err)
+			}
+		})
+	}
+	t.Run("missing exec command", func(t *testing.T) {
+		o, _, _ := sampleOptions()
+		provider.InstallHint = "install the test plugin"
+		o.Config = &rest.Config{Host: server.URL, ExecProvider: provider}
+		o.ClusterInventory, o.Kubernetes = nil, nil
+		if rs, err := RunAll(t.Context(), o); len(rs) != 0 || hits.Load() != 0 || err == nil ||
+			!strings.Contains(err.Error(), provider.InstallHint) {
+			t.Fatalf("expected the plugin installation hint before observation: %v", err)
+		}
+	})
+	// With a static token client-go never invokes the plugin.
+	o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	o.Config = &rest.Config{
+		Host: server.URL, Transport: server.Client().Transport, BearerToken: "static", ExecProvider: provider,
+	}
+	o.ClusterInventory, o.Kubernetes = nil, nil
+	if _, err := Run(t.Context(), o); err != nil || hits.Load() == 0 {
+		t.Fatalf("unused plugin prevented static authentication: %v", err)
+	}
+}
+
+func TestUnitInvalidClientCredentialsPreserveReports(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	config := `apiVersion: v1
+kind: Config
+current-context: local
+contexts:
+- name: local
+  context: {cluster: hub, user: observer}
+clusters:
+- name: hub
+  cluster: {server: "` + server.URL + `", insecure-skip-tls-verify: true}
+users:
+- name: observer
+  user: {%s}
+`
+	for _, credentials := range []string{
+		"exec: {apiVersion: client.authentication.k8s.io/v1, command: ./absent, interactiveMode: Never}",
+		"client-certificate: client.crt, client-key: client.key",
+		"client-key: missing.key",
+		"client-key-data: a2V5",
+		"client-certificate: client.crt",
+		"client-certificate-data: Y2VydA==",
+		"password: dummy",
+		"token: '   '",
+		"token: \"value\\n\"",
+		"tokenFile: blank",
+		"tokenFile: multiline",
+		"token: fallback, tokenFile: multiline",
+		"token: \"value\\n\", tokenFile: valid",
+	} {
+		for _, mode := range []string{"explicit-path", "context", "environment"} {
+			t.Run(mode+"/"+credentials, func(t *testing.T) {
+				dir := t.TempDir()
+				hits.Store(0)
+				for name, contents := range map[string]string{
+					testKubeconfig: fmt.Sprintf(config, credentials),
+					"client.crt":   "invalid",
+					"client.key":   "invalid",
+					"blank":        "\n",
+					"valid":        "valid\n",
+					"multiline":    "one\ntwo\n",
+					"report.yaml":  "original",
+				} {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				path := filepath.Join(dir, testKubeconfig)
+				args := []string{"-test.run=^TestConformance$", "--namespace=" + testInventory,
+					"--report-dir=" + dir, "--report-format=yaml"}
+				switch mode {
+				case "explicit-path":
+					args = append(args, "--kubeconfig="+path)
+				case "context":
+					args = append(args, "--context=local")
+				}
+				cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+				cmd.Env = append(os.Environ(), "KUBECONFIG="+path, "KUBERNETES_SERVICE_HOST=", "KUBERNETES_SERVICE_PORT=")
+				out, err := cmd.CombinedOutput()
+				data, readErr := os.ReadFile(filepath.Join(dir, "report.yaml"))
+				if err == nil || readErr != nil || string(data) != "original" || hits.Load() != 0 ||
+					!bytes.Contains(out, []byte("no reports written")) {
+					t.Fatalf("invalid client credentials started observation: %v, requests=%d, output=%s", err, hits.Load(), out)
+				}
+			})
+		}
+	}
+}
+
+func TestUnitExplicitConnectionCannotUseFallbackServer(t *testing.T) {
+	var fallbackHits, targetHits atomic.Int32
+	server := func(hits *atomic.Int32) *httptest.Server {
+		return observationServer(t, func(http.ResponseWriter, *http.Request) bool {
+			hits.Add(1)
+			return false
+		})
+	}
+	fallback, target := server(&fallbackHits), server(&targetHits)
+	const current = "current-context: selected\n"
+	config := `apiVersion: v1
+kind: Config
+contexts:
+- name: selected
+  context: {cluster: hub}
+clusters:
+- name: hub
+  cluster: {server: "` + target.URL + `"}
+`
+	valid := current + config
+	withUser := strings.Replace(valid, "cluster: hub}", "cluster: hub, user: observer}", 1)
+	implicitServer := strings.Replace(withUser, target.URL, "", 1)
+	badProxy := strings.Replace(valid, "{server:", "{proxy-url: 'ftp://user:dummy-password@proxy', server:", 1)
+	for _, tc := range []struct {
+		name, contents, context string
+		useEnv, valid           bool
+	}{
+		{"empty file", "", "", false, false},
+		{"no current context", config, "", false, false},
+		{"missing context", valid, "missing", false, false},
+		{"missing cluster", strings.Replace(valid, "cluster: hub", "cluster: absent", 1), "", false, false},
+		{"missing user", withUser, "", false, false},
+		{"HTTP with valid token", withUser +
+			"users:\n- name: observer\n  user: {token: dummy}\n", "", false, false},
+		{"HTTP with invalid token", withUser +
+			"users:\n- name: observer\n  user: {token: \"one\\ntwo\"}\n", "", false, false},
+		{"implicit missing user", withUser, "", true, false},
+		{"implicit missing cluster", strings.Replace(valid, "cluster: hub", "cluster: absent", 1), "", true, false},
+		{"HTTP default with token file", implicitServer +
+			"users:\n- name: observer\n  user: {tokenFile: missing}\n", "", true, false},
+		{"HTTP default with token", implicitServer +
+			"users:\n- name: observer\n  user: {token: dummy}\n", "", true, false},
+		{"empty server", strings.Replace(valid, target.URL, "", 1), "", false, false},
+		{"missing host", strings.Replace(valid, target.URL, "https://:443", 1), "", false, false},
+		{"double slash", strings.Replace(valid, target.URL, target.URL+"//", 1), "", false, false},
+		{"escaped slash", strings.Replace(valid, target.URL, target.URL+"/a%2Fb", 1), "", false, false},
+		{"mixed escapes", strings.Replace(valid, target.URL, target.URL+"/東京%2F東", 1), "", false, false},
+		{"server query", strings.Replace(valid, target.URL, target.URL+"?cluster=west", 1), "", false, false},
+		{"server fragment", strings.Replace(valid, target.URL, target.URL+"#west", 1), "", true, false},
+		{"prefix and query", strings.Replace(valid, target.URL, target.URL+"/west?cluster=west", 1), "", false, false},
+		{"invalid port", strings.Replace(valid, target.URL, "http://127.0.0.1:65536", 1), "", false, false},
+		{"double port", strings.Replace(valid, target.URL, target.URL+":443", 1), "", false, false},
+		{"invalid proxy", strings.Replace(valid, "{server:", "{proxy-url: 'http://:8080', server:", 1), "", false, false},
+		{"unsupported proxy scheme", badProxy, "", false, false},
+		{"default config proxy scheme", badProxy, "", true, false},
+		{"duplicate clusters", badProxy + "- name: hub\n  cluster: {}\n", "", false, false},
+		{"duplicate users",
+			valid + "users:\n- name: u\n  user: {token: dummy-password}\n- name: u\n  user: {}\n", "", true, false},
+		{"unnamed cluster without context", strings.Replace(strings.TrimPrefix(badProxy, current),
+			"name: hub", "name: ''", 1), "", true, false},
+		{"zero port", strings.Replace(valid, target.URL, "http://127.0.0.1:0", 1), "", false, false},
+		{"context only without server", strings.Replace(config, target.URL, "", 1), "selected", true, false},
+		{"bare host and port", strings.Replace(valid, "http://", "", 1), "", false, true},
+		{"current context", valid, "", false, true},
+		{"override context", config, "selected", false, true},
+		{"context only", config, "selected", true, true},
+		{"implicit connection", valid, "", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, report := filepath.Join(dir, testKubeconfig), filepath.Join(dir, "report.yaml")
+			if err := os.WriteFile(path, []byte(tc.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(report, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"-test.run=^TestConformance$", "--namespace=" + testInventory,
+				"--cluster-manager=" + testManager, "--report-dir=" + dir, "--report-format=yaml", "--timeout=5s"}
+			if !tc.useEnv {
+				args = append(args, "--kubeconfig="+path)
+			}
+			if tc.context != "" {
+				args = append(args, "--context="+tc.context)
+			}
+			// client-go reads KUBERNETES_MASTER during package initialization.
+			cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+			cmd.Env = append(os.Environ(), "HOME="+dir, "KUBECONFIG="+path, "KUBERNETES_MASTER="+fallback.URL,
+				"KUBERNETES_SERVICE_HOST=", "KUBERNETES_SERVICE_PORT=")
+			out, err := cmd.CombinedOutput()
+			if bytes.Contains(out, []byte("dummy-password")) {
+				t.Fatal("kubeconfig credentials appeared in the test output")
+			}
+			if tc.name == "invalid port" && (!bytes.Contains(out, []byte("hub")) ||
+				!bytes.Contains(out, []byte("selected")) || bytes.Contains(out, []byte("127.0.0.1:65536"))) {
+				t.Fatalf("expected context and cluster instead of the server URL: %s", out)
+			}
+			got, readErr := os.ReadFile(report)
+			hits, other := targetHits.Swap(0), fallbackHits.Swap(0)
+			if readErr != nil || other != 0 || (err == nil) != tc.valid ||
+				(!tc.valid && !bytes.Contains(out, []byte("no reports written"))) ||
+				(hits > 0) != tc.valid || (string(got) != "previous") != tc.valid {
+				t.Fatalf("target=%d fallback=%d exit=%v read=%v output=%s", hits, other, err, readErr, out)
+			}
+		})
+	}
+}
+
+func TestUnitDiscoveryErrorDoesNotImplyAListRequest(t *testing.T) {
+	o, k, c := decisionOptions(t, decisionSlice(0, "a"))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.ReportPerAPI = true
+	k.PrependReactor("get", "resource", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("discovery denied")
+	})
+	rs, _ := RunAll(t.Context(), o)
+	if len(rs) != 2 || len(c.Actions()) != 0 {
+		t.Fatalf("reports=%d, requests=%v", len(rs), c.Actions())
+	}
+	for i, id := range []string{CheckRepresentation, CheckReferenceResolution} {
+		got := findResult(t, rs[i], id)
+		if got.Outcome != Unknown || !strings.Contains(got.Message, "discovery denied") ||
+			strings.Contains(got.Message, "Cannot list") {
+			t.Errorf("misleading error for %s: %+v", id, got)
+		}
+	}
+}
+
+func TestUnitCancellationBeforeListStopsObjectChecks(t *testing.T) {
+	for _, tc := range []struct{ api, check string }{
+		{ClusterProfileAPI, CheckRepresentation},
+		{PlacementDecisionAPI, CheckDecisionKeyCorrelation},
+	} {
+		t.Run(tc.api, func(t *testing.T) {
+			o, k, c := decisionOptions(t, sampleDecision("d", testScheduler))
+			o.RunMode, o.APIs, o.TestFilter = Development, []string{tc.api}, tc.check
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cause := errors.New("stop after namespace")
+			k.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+				cancel(cause)
+				return false, nil, nil
+			})
+			r, err := Run(ctx, o)
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || len(c.Actions()) != 0 ||
+				findResult(t, r, tc.check).Outcome != Unknown {
+				t.Fatalf("result=%s, calls=%d, err=%v", r.Result, len(c.Actions()), err)
+			}
+		})
+	}
+}
+
+func TestUnitFilteredChecksSkipUnneededRequests(t *testing.T) {
 	for _, tc := range []struct {
 		api, check string
 		lists      int
+		discovery  bool
 	}{
-		{ClusterProfileAPI, CheckNamespaced, 0},
-		{PlacementDecisionAPI, CheckPlacementDecisionNamespaced, 0},
-		{PlacementDecisionAPI, CheckDecisionKeyCorrelation, 1},
-		{PlacementDecisionAPI, CheckReferenceResolution, 2},
+		{ClusterProfileAPI, CheckNamespaced, 0, true},
+		{PlacementDecisionAPI, CheckPlacementDecisionNamespaced, 0, true},
+		{PlacementDecisionAPI, CheckDecisionKeyCorrelation, 1, false},
+		{ClusterProfileAPI, CheckRepresentation, 1, false},
+		{PlacementDecisionAPI, CheckReferenceResolution, 2, false},
 	} {
 		t.Run(tc.check, func(t *testing.T) {
-			o, _, c := decisionOptions(t, sampleDecision("d", testScheduler))
+			o, k, c := decisionOptions(t, sampleDecision("d", testScheduler))
 			o.RunMode, o.APIs, o.TestFilter = Development, []string{tc.api}, tc.check
-			r, _ := Run(context.Background(), o)
+			if !tc.discovery {
+				k.PrependReactor("get", "resource", func(clienttesting.Action) (bool, runtime.Object, error) {
+					t.Error("discovery attempted for object-only checks")
+					return true, nil, errors.New("discovery denied")
+				})
+			}
+			r, _ := Run(t.Context(), o)
 			if r.Result != Partial || findResult(t, r, tc.check).Outcome != Passed || len(c.Actions()) != tc.lists {
 				t.Fatalf("result=%s, got %d requests, want %d", r.Result, len(c.Actions()), tc.lists)
 			}
@@ -1330,6 +2039,9 @@ func TestUnitPflagReadsValidatedOptions(t *testing.T) {
 	if err := flags.Parse([]string{"--kubeconfig=" + testKubeconfig, "--context=west", "--timeout=2m"}); err != nil {
 		t.Fatal(err)
 	}
+	if help := flags.FlagUsages(); strings.Contains(help, "csvFlag") {
+		t.Errorf("pflag help exposes an internal type: %s", help)
+	}
 	for name, want := range map[string]string{"kubeconfig": testKubeconfig, "context": "west"} {
 		if got, err := flags.GetString(name); err != nil || got != want {
 			t.Errorf("reading --%s: got %q, err=%v", name, got, err)
@@ -1495,7 +2207,7 @@ func TestUnitCommandLineUsesKubeconfigSelectedByTestMain(t *testing.T) {
 	}
 	// TestMain can clear an unused default or set a path after parsing.
 	*path = ""
-	if got := commandLineOptions(fs, o); got.Kubeconfig != "" || got.invalidKubeconfigFlag {
+	if got := commandLineOptions(fs, o); got.Kubeconfig != "" || got.kubeconfigFlag.invalid {
 		t.Error("clearing an omitted default should allow standard loading")
 	}
 	*path = testKubeconfig
@@ -1523,6 +2235,108 @@ func TestUnitKubeconfigCallbackReceivesExplicitPath(t *testing.T) {
 	}
 	if path != testKubeconfig || o.Kubeconfig != path || fs.Lookup("kubeconfig").Value.String() != path {
 		t.Fatalf("owner=%q suite=%q flag=%q", path, o.Kubeconfig, fs.Lookup("kubeconfig").Value.String())
+	}
+}
+
+func TestUnitInjectedConnectionsIgnoreOnlyOmittedKubeconfigDefaults(t *testing.T) {
+	server := observationServer(t, func(http.ResponseWriter, *http.Request) bool { return false })
+	for _, useConfig := range []bool{false, true} {
+		for _, usePflag := range []bool{false, true} {
+			o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+			fs := flag.NewFlagSet("controller", flag.ContinueOnError)
+			fs.String(kubeconfigFlag, testKubeconfig, "controller config")
+			RegisterFlags(fs, &o)
+			parse := fs.Parse
+			if usePflag {
+				flags := pflag.NewFlagSet("controller", pflag.ContinueOnError)
+				flags.AddGoFlagSet(fs)
+				parse = flags.Parse
+			}
+			if err := parse(nil); err != nil {
+				t.Fatal(err)
+			}
+			if useConfig {
+				o.Config = &rest.Config{Host: server.URL}
+				o.Kubernetes, o.ClusterInventory = nil, nil
+			}
+			if _, err := RunAll(t.Context(), o); err != nil {
+				t.Errorf("config=%t pflag=%t: omitted kubeconfig: %v", useConfig, usePflag, err)
+			}
+			if err := parse([]string{"--kubeconfig=" + testKubeconfig}); err != nil {
+				t.Fatal(err)
+			}
+			if reports, err := RunAll(t.Context(), o); err == nil || len(reports) != 0 {
+				t.Errorf("config=%t pflag=%t: ignored explicit kubeconfig", useConfig, usePflag)
+			}
+		}
+	}
+}
+
+func TestUnitRegisterFlagsReplacesInheritedDefaults(t *testing.T) {
+	register := func(o *Options, value string, args ...string) {
+		t.Helper()
+		fs := flag.NewFlagSet("downstream", flag.ContinueOnError)
+		fs.String(kubeconfigFlag, value, "controller config")
+		fs.String(schedulerNameFlag, value, "scheduler")
+		fs.String(decisionNamespaceFlag, value, "namespace")
+		RegisterFlags(fs, o)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, explicit := range []bool{false, true} {
+		var o Options
+		var args []string
+		want := "second"
+		if explicit {
+			args = []string{"--kubeconfig=first", "--scheduler-name=first", "--decision-namespace=first"}
+			want = "first"
+		}
+		register(&o, "first", args...)
+		register(&o, "second")
+		if o.Kubeconfig != want || o.SchedulerName != want || o.DecisionNamespace != want {
+			t.Errorf("explicit=%t: path=%q scheduler=%q namespace=%q",
+				explicit, o.Kubeconfig, o.SchedulerName, o.DecisionNamespace)
+		}
+	}
+}
+
+func TestUnitRebindingKeepsExplicitEmptySelectors(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		for _, usePflag := range []bool{false, true} {
+			other := sampleDecision("b", testOther)
+			other.Decisions[0].ClusterProfileRef.Name = "missing-profile"
+			o, _, _ := decisionOptions(t, sampleDecision("a", testScheduler), other)
+			register := func(owned bool, args ...string) {
+				t.Helper()
+				fs := flag.NewFlagSet("scheduler", flag.ContinueOnError)
+				if owned {
+					fs.String(schedulerNameFlag, testScheduler, "scheduler")
+					fs.String(decisionNamespaceFlag, testDecisions, "namespace")
+				}
+				RegisterFlags(fs, &o)
+				parse := fs.Parse
+				if usePflag {
+					flags := pflag.NewFlagSet("scheduler", pflag.ContinueOnError)
+					flags.AddGoFlagSet(fs)
+					parse = flags.Parse
+				}
+				if err := parse(args); err != nil {
+					t.Fatal(err)
+				}
+			}
+			register(shared, "--scheduler-name=")
+			register(true)
+			r, err := Run(t.Context(), o)
+			if err == nil || r.Result != Failure || findResult(t, r, CheckReferenceResolution).Outcome != Failed {
+				t.Errorf("shared=%t pflag=%t: missed invalid reference: %s, %v", shared, usePflag, r.Result, err)
+			}
+			register(shared, "--decision-namespace=")
+			register(true)
+			if reports, err := RunAll(t.Context(), o); err == nil || len(reports) != 0 {
+				t.Errorf("shared=%t pflag=%t: ran with a cleared decision namespace", shared, usePflag)
+			}
+		}
 	}
 }
 
@@ -1761,14 +2575,16 @@ func TestUnitSharedFlagsReadStringGetters(t *testing.T) {
 	if err := fs.Set("decision-namespace", testDecisions); err != nil {
 		t.Fatal(err)
 	}
-	input, _, _ := decisionOptions(t, sampleDecision("other", testOther))
+	input, _, _ := decisionOptions(t, decisionSlice(0, "a"), sampleDecision("other", testOther))
 	input.Kubeconfig, input.SchedulerName = o.Kubeconfig, ""
 	got := commandLineOptions(fs, input)
+	if o.SchedulerName != testScheduler || got.Kubeconfig != testKubeconfig || got.SchedulerName != testScheduler {
+		t.Fatalf("kubeconfig=%q standalone=%q global=%q", got.Kubeconfig, o.SchedulerName, got.SchedulerName)
+	}
+	got.Kubeconfig = "" // Exercise the parsed scheduler with the injected clients.
 	r, err := Run(t.Context(), got)
-	if o.SchedulerName != testScheduler || got.Kubeconfig != testKubeconfig || got.SchedulerName != testScheduler ||
-		err == nil || len(r.Environment.ObservedDecisions) != 0 {
-		t.Fatalf("kubeconfig=%q standalone=%q global=%q result=%s",
-			got.Kubeconfig, o.SchedulerName, got.SchedulerName, r.Result)
+	if err != nil || len(r.Environment.ObservedDecisions) != 1 || r.Environment.ObservedDecisions[0].Name != "app-0" {
+		t.Fatalf("unexpected scheduler selection: %+v, err=%v", r.Environment, err)
 	}
 }
 

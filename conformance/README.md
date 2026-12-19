@@ -304,9 +304,38 @@ An empty `--apis`, `--profiles` or `--report-format` list fails the run, as do u
 APIs, profiles, or features. A claimed feature must belong to a selected profile.
 An empty `--supported-features` list claims no optional capabilities.
 
-In the suite's test binary, omit `--kubeconfig` and `--context` to use
-the standard Kubernetes loading rules. Downstream users can supply
+For a specific cluster, pass `--kubeconfig` or `--context`. Omitting both
+keeps the existing client-go defaults. If no configuration supplies a
+server, this can select `KUBERNETES_MASTER` or `http://localhost:8080`.
+A test running in a Pod can pass `rest.InClusterConfig()` through
+`Options.Config` to use its service account.
+
+If you supply either connection flag, the selected context must identify
+a cluster with a server address. A server URL can include a path prefix
+such as `/clusters/west`. The suite rejects queries, fragments and paths
+that client-go would rewrite, such as `/clusters/east%2Fwest`, repeated
+slashes or `..` segments. With or without those flags, any cluster or user
+named by the selected context must exist in the configuration.
+Use HTTPS for a kubeconfig user with credentials, including when the
+server comes from `KUBERNETES_MASTER`. Over HTTP, client-go would omit those
+credentials. Supply a client certificate and key together, and a username
+with any password.
+Use a regular file containing a single non-empty token, even if you also
+provide an inline token. An inline kubeconfig token must contain no
+whitespace. A token file may end with a newline. Client-go copies the file
+into `rest.Config.BearerToken` when loading it. With `BearerTokenFile` set,
+the suite trims a verbatim copy of the current file. It also accepts one
+final LF or CRLF on a cached token because the file can rotate between
+loading the configuration and running the suite.
+The suite rejects pipes because client-go reads the file again on refresh.
+A direct `rest.Config` with credentials also requires HTTPS. A bare
+`host:port` without TLS settings can default to HTTP. Use a server URL
+such as `https://hub.example:6443` when supplying a token.
+The suite does not fall back to a default server or in-cluster credentials for an
+incomplete selection. Downstream users can supply
 [their own defaults](#integrating-the-suite).
+Omit `--context` to use the current context. The CLI rejects explicitly
+blank values for both `--context` and `--kubeconfig`.
 To use the defaults for `--report-dir`, `--run-mode`, `--mode`,
 `--suite-version` or `--timeout`, omit those flags as well. The suite rejects
 explicit blank values for these flags and non-positive timeouts.
@@ -370,10 +399,11 @@ excludes conformance. Invalid flag values such as `--kubeconfig=` stop
 the whole test binary before any test runs.
 If a framework owns `--kubeconfig`, `TestConformance`
 reads its current path after `TestMain` setup.
-If setup calls controller-runtime's `GetConfig()`, pass that same REST
-configuration in `Options.Config` to `RunConformance`. A controller-runtime
-import that finds an existing `--kubeconfig` flag can copy its default
-before parsing and miss a later explicit path.
+If setup also uses controller-runtime, note that `config.GetConfig()` does
+not read the suite's `--context`. A controller-runtime import that finds
+an existing `--kubeconfig` flag can copy its default before parsing and
+miss a later explicit path. When using the suite's connection flags,
+let the suite load the selected context. Leave `Options.Config` unset.
 
 For PlacementDecision tests, call `RegisterPlacementDecisionFlags` in
 `TestMain` before `flag.Set`, `pflag.AddGoFlagSet`, parsing flags or calling
@@ -400,10 +430,28 @@ Use a fresh `--report-dir` for each CI run so a failed invocation cannot
 publish an earlier run's reports as its artifacts.
 
 For programmatic configuration, `RunConformance(t, options)` accepts per-run
-`Options`, including connection settings or explicit clients. `Run(ctx, options)`
-returns a typed report and an error without invoking Go test failure handlers;
-`RunAll(ctx, options)` does the same for several selected profiles and returns one
-report per matching profile. In Go, nil and empty `Options.APIs` and
+`Options`, including connection settings or explicit clients. Use named fields
+in `Options` literals. Choose one source for the connection.
+
+- To use `--kubeconfig` or `--context`, pass the parsed options directly.
+- To reuse a REST configuration from setup, set `Options.Config` with a
+  server host and omit both connection flags. The suite cannot verify
+  which context was used to build an existing REST configuration.
+  Check the server and credentials in setup before passing that configuration.
+- If you supply both clients, omit `Config`, `Kubeconfig` and `Context`.
+  With just one client, the suite builds the other from the selected
+  source. Make sure both clients point to the same cluster.
+
+The suite rejects connection settings it would otherwise ignore before
+making requests or writing reports.
+
+`Run(ctx, options)` returns a typed report and an error without invoking
+Go test failure handlers.
+`RunAll(ctx, options)` returns one report per matching profile once
+observation starts. It returns a nil slice and an error if validation
+or client initialization fails, or if the run is canceled before observation.
+Check the slice length before indexing it.
+In Go, nil and empty `Options.APIs` and
 `Options.Profiles` slices both mean that selector is unset.
 
 If observation stops early, use `errors.Is(err, context.Canceled)` or
@@ -414,7 +462,8 @@ error identifies the affected profiles. The shared deadline includes
 checks to proceed. Exhausting the run deadline stops further requests.
 
 If `Run` receives invalid selectors, multiple profiles or invalid shared
-options, cannot initialize the clients or matches no checks, it returns
+options, cannot initialize the clients, is canceled before observation,
+or matches no checks, it returns
 check diagnostics without a profile name or API.
 `WriteReports` rejects these diagnostics.
 For profile-specific setup errors, such as a missing decision namespace,
@@ -426,8 +475,9 @@ observation. An invalid kubeconfig or context, missing or invalid namespace
 name, negative expected count, invalid shared option, conflicting output
 path or filter that matches no checks leaves existing files untouched.
 An excluded profile needs no namespace.
-The PlacementDecision profile only lists referenced ClusterProfiles when
-the reference resolution check runs.
+Only the availability and namespace scope checks request API resource
+discovery. Only the reference resolution check lists ClusterProfiles
+referenced by PlacementDecisions.
 
 For an independent `flag.FlagSet`, `RegisterFlags` binds both profiles.
 Define any custom scheduler flags first so the suite can reuse them.
@@ -436,10 +486,21 @@ To share a single `--kubeconfig` path with controller-runtime, call its
 `conformance.RegisterFlags(fs, &o)` so both clients receive the parsed path.
 When the flag is omitted, a non-empty `Options.Kubeconfig` takes precedence
 over the existing flag default for the suite. Either path takes precedence
-over `KUBECONFIG`. Register before parsing so the suite receives the value
+over `KUBECONFIG` when the suite loads a kubeconfig. With a REST config
+or both clients, the suite ignores an inherited flag default. Passing
+that same path explicitly still produces a conflict.
+When reusing `Options` with another `FlagSet`, inherited defaults for the
+kubeconfig, decision namespace and scheduler come from the new set.
+Previously parsed values remain in `Options`. For example, an explicit
+`--scheduler-name=` still selects all schedulers when the next set has a
+non-empty default. Use fresh options for independent invocations.
+Register before parsing so the suite receives the value
 even when a callback owns the flag. A custom `--kubeconfig` value must
 return a single path as a string from `Get()` or, if unavailable,
-from `String()`. Handle parsing errors before running the suite.
+from `String()`. The suite wraps shared Go flags to capture arguments.
+It forwards `Set`, `Get` and pflag `Type` when available. Keep a reference
+to a custom value if you need its concrete type after registration.
+Handle parsing errors before running the suite.
 
 For example, `--mode --context=missing` fails during parsing so the
 command cannot silently use the default context. Both `flag` and `pflag`
@@ -456,7 +517,9 @@ and an explicit default, especially with pflag. In that case the suite
 rejects a blank or unreadable shared kubeconfig even if omitted, or a default that could
 override a different path or selector in `Options`. This also applies with
 injected clients. To reuse a path saved by an earlier callback, set
-`Options.Kubeconfig` after registration.
+`Options.Kubeconfig` after registration and let the suite build the clients.
+For a REST config or injected clients, register before parsing or pass
+fresh `Options` directly without registering flags on the parsed set.
 
 For a standalone command using pflag, register the suite on an independent
 Go flag set as below. Call `AddGoFlagSet(fs)` after registration and before
@@ -499,10 +562,8 @@ capability rather than an additional normative requirement in the KEP.
 | `unknown` | At least one of those checks could not be determined, or a run error occurred, without a failure |
 | `failure` | A Required check found a violation, or a claimed feature did not meet its requirement |
 
-Precedence is `failure`, `unknown`, `partial`, then `success`. If a filter matches
-no checks, `Run` returns `unknown` with an error and the CLI exits unsuccessfully
-without writing reports. Inspect the report's result and claimed features
-when determining conformance.
+Precedence is `failure`, `unknown`, `partial`, then `success`. Inspect the
+report's result and claimed features when determining conformance.
 With valid inputs, the runner writes the report even when
 a check fails or verification is incomplete. It exits unsuccessfully for any
 result other than `success`.

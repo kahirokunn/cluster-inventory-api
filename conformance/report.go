@@ -25,11 +25,13 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,9 +42,30 @@ import (
 
 var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func validURL(s string) bool {
+func parseHTTPURL(s string) (*url.URL, bool) {
 	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+	return u, err == nil && (u.Scheme == "http" || u.Scheme == "https") && validURLHost(u)
+}
+
+// url.Parse accepts a second port as part of the hostname, and numeric
+// ports outside the TCP destination range. Colons require a bracketed IPv6 literal.
+func validURLHost(u *url.URL) bool {
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6()
+	}
+	return host != "" && !strings.ContainsAny(host, ":[]") &&
+		!strings.HasPrefix(host, ".") && !strings.Contains(host, "..")
 }
 
 func validateMetadata(implementation Implementation, suite Source) error {
@@ -69,10 +92,10 @@ func validateMetadata(implementation Implementation, suite Source) error {
 			errs = append(errs, fmt.Errorf("%s source must be clean for submission", source.name))
 		}
 	}
-	if !validURL(implementation.URL) {
+	if _, ok := parseHTTPURL(implementation.URL); !ok {
 		errs = append(errs, errors.New("implementation.url must be an absolute HTTP(S) URL"))
 	}
-	if !validURL(implementation.Reproduction) {
+	if _, ok := parseHTTPURL(implementation.Reproduction); !ok {
 		errs = append(
 			errs,
 			errors.New(

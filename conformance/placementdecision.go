@@ -136,6 +136,8 @@ var placementDecisionResource = servedResource{
 	namespacedCheck:   CheckPlacementDecisionNamespaced,
 }
 
+var errMissingDecisionNamespace = errors.New("environment.decisionNamespace is required")
+
 var placementDecisionProducer = profile{
 	name:     PlacementDecisionProducerProfile,
 	api:      PlacementDecisionAPI,
@@ -152,7 +154,7 @@ var placementDecisionProducer = profile{
 	},
 	validateEnvironment: func(e Environment) error {
 		if strings.TrimSpace(e.DecisionNamespace) == "" {
-			return errors.New("decision-namespace is required: select the namespace a scheduler publishes to")
+			return errMissingDecisionNamespace
 		}
 		return validateNamespaceName(e.DecisionNamespace)
 	},
@@ -211,9 +213,13 @@ func observePlacementDecisions(
 		return nil, err
 	}
 	s := decisionSnapshot{schedulerName: o.SchedulerName}
-	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
+	s.discovered = discoverResource(ctx, o, checks, placementDecisionResource)
 	s.listError = s.apiError
-	if s.apiError == nil && (len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]) {
+	needsList := len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]
+	if s.apiError == nil && needsList {
+		s.listError = ctx.Err()
+	}
+	if s.listError == nil && needsList {
 		var list *cp.PlacementDecisionList
 		list, s.listError = o.ClusterInventory.ApisV1alpha2().PlacementDecisions(o.DecisionNamespace).List(
 			ctx,
@@ -366,6 +372,9 @@ func decimalIndex(value string) string {
 func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	if req.ID == CheckPlacementDecisionAPIAvailability || req.ID == CheckPlacementDecisionNamespaced {
 		return checkAPI(req, s.discovered, placementDecisionResource, s.listError)
+	}
+	if s.apiError != nil {
+		return outcome(req, Unknown, "API discovery failed: "+s.apiError.Error())
 	}
 	if s.listError != nil {
 		return outcome(req, Unknown, "Cannot list placement decisions: "+s.listError.Error())
