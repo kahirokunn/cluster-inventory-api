@@ -69,7 +69,9 @@ selected decision namespace. A decision can span multiple slices with the same
 `multicluster.x-k8s.io/decision-key`. With `--scheduler-name`, one matching slice
 selects all slices with that key and revision, including slices that omit
 `schedulerName` or report a different name. A duplicate target or a dangling
-reference in any of those slices fails the corresponding check.
+reference in any of those slices fails the corresponding check. In a shared
+namespace the result describes the selected decisions, which may include
+slices from several schedulers.
 
 A slice without a key must match the scheduler name itself. If both fields
 are absent, the filter cannot attribute the slice to a scheduler. The key
@@ -80,14 +82,24 @@ another scheduler published the slice.
 Omit the filter to check every slice in the namespace.
 
 During a reschedule, the suite looks for earlier indexes under the same key
-in all selected revisions. Another revision can explain an earlier index
-only if none of its slices names a scheduler. For example, A publishes
+in all selected revisions. An unselected revision can explain an earlier
+index only if none of its slices names a scheduler. For example, A publishes
 indexes 0 and 2 in one revision. In another revision, index 0 names B and
 index 1 omits the name. With `--scheduler-name A`, the suite still reports
-the gap at index 1. The key check names excluded slices that contribute
-to the sequence starting at index 0 for a selected key. It counts other
-unnamed exclusions without listing their names. Only selected slices can
-introduce a gap or a reference to check. The suite checks
+the gap at index 1. Both slices belong to B's revision and neither counts
+as unattributed.
+
+If the second revision names no scheduler, index 1 can satisfy the key
+check. Ordering within A's revision remains unverified. Without an ordering
+claim, an otherwise passing run can succeed. Only selected slices add
+references to check. The key and scheduler name checks count slices that
+cannot be attributed to any scheduler. The key check also names those
+that contribute to the sequence starting at index 0 for a selected key.
+The `SchedulerName` check covers selected slices only. To check that every
+slice identifies its scheduler, use a dedicated namespace and omit
+`--scheduler-name`. A filter can exclude an entire unnamed decision.
+
+The suite checks
 target uniqueness and slice ordering within each key and `multicluster.x-k8s.io/decision-revision`,
 so the same ClusterProfile can appear in both the old and new results. KEP-5313 names
 `decision-revision` once, as a value consumers SHOULD group slices by. It does not define the
@@ -268,7 +280,7 @@ one revision still fail.
 | `--namespace` | Inventory namespace, required when the ClusterProfile profile runs |
 | `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
-| `--decision-namespace` | Namespace a scheduler publishes PlacementDecisions to; required when that profile is selected |
+| `--decision-namespace` | Namespace where the scheduler publishes PlacementDecisions, required when that profile runs |
 | `--scheduler-name` | Select revisions containing a matching slice, including all slices with that key and revision. Empty or omitted selects all schedulers. |
 | `--apis`, `--profiles` | API/profile selection: `ClusterProfile`, `PlacementDecision` and `CLUSTERPROFILE-PRODUCER`, `PLACEMENTDECISION-PRODUCER`; defaults to the ClusterProfile producer |
 | `--supported-features` | Comma-separated Optional capabilities claimed by the implementation |

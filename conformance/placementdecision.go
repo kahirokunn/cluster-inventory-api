@@ -197,6 +197,8 @@ type decisionSnapshot struct {
 	// profiles are the ClusterProfiles in every namespace a reference points to.
 	profiles      map[types.NamespacedName]bool
 	profileErrors map[string]error
+	// Namespaces not attempted after cancellation or a rate limiter deadline.
+	unlisted map[string]bool
 }
 
 func observePlacementDecisions(
@@ -225,19 +227,14 @@ func observePlacementDecisions(
 			s.groups = groupDecisions(s.decisions)
 		}
 	}
-	if checks[CheckReferenceResolution] {
-		s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
+	interruption := observationContextError(ctx, s.listError)
+	if s.listError == nil && checks[CheckReferenceResolution] {
+		interruption = s.listReferencedProfiles(ctx, o)
 	}
 	for _, d := range s.decisions {
 		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
 	}
-	check := func(req Requirement) TestResult { return checkDecisions(req, s) }
-	for _, ns := range slices.Sorted(maps.Keys(s.profileErrors)) {
-		if err := observationContextError(ctx, s.profileErrors[ns]); err != nil {
-			return check, fmt.Errorf("list referenced ClusterProfiles in namespace %q: %w", ns, err)
-		}
-	}
-	return check, observationContextError(ctx, s.listError)
+	return func(req Requirement) TestResult { return checkDecisions(req, s) }, interruption
 }
 
 // A group is identified by a decision key or name base within a namespace and revision.
@@ -294,34 +291,47 @@ func groupDecisions(decisions []cp.PlacementDecision) []decisionGroup {
 
 // listReferencedProfiles lists ClusterProfiles once per referenced namespace,
 // which may lie outside the decision namespace.
-func listReferencedProfiles(
-	ctx context.Context,
-	o Options,
-	decisions []cp.PlacementDecision,
-) (map[types.NamespacedName]bool, map[string]error) {
+func (s *decisionSnapshot) listReferencedProfiles(ctx context.Context, o Options) error {
+	var interruptions []error
 	namespaces := []string{}
-	for _, d := range decisions {
+	for _, d := range s.decisions {
 		for _, e := range d.Decisions {
 			namespaces = append(namespaces, profileRef(d, e).Namespace)
 		}
 	}
 	slices.Sort(namespaces)
-	profiles, errs := map[types.NamespacedName]bool{}, map[string]error{}
+	s.profiles = map[types.NamespacedName]bool{}
+	s.profileErrors = map[string]error{}
+	s.unlisted = map[string]bool{}
+	limited := false
 	for _, namespace := range slices.Compact(namespaces) {
-		if err := ctx.Err(); err != nil {
-			errs[namespace] = err
+		if limited || ctx.Err() != nil {
+			s.unlisted[namespace] = true
 			continue
 		}
 		list, err := o.ClusterInventory.ApisV1alpha2().ClusterProfiles(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			errs[namespace] = err
+			limited = rateLimitExceedsDeadline(ctx, err)
+			s.profileErrors[namespace] = err
+			// A later cancellation belongs to the request it interrupts.
+			if cause := observationContextError(ctx, err); cause != nil {
+				interruptions = append(interruptions,
+					fmt.Errorf("list referenced ClusterProfiles in namespace %q: %w", namespace, cause))
+			}
 			continue
 		}
 		for _, p := range list.Items {
-			profiles[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = true
+			s.profiles[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = true
 		}
 	}
-	return profiles, errs
+	if n := len(s.unlisted); n > 0 {
+		cause := observationContextError(ctx, ctx.Err())
+		if cause == nil {
+			cause = context.DeadlineExceeded
+		}
+		interruptions = append(interruptions, fmt.Errorf("skipped %d reference namespaces: %w", n, cause))
+	}
+	return errors.Join(interruptions...)
 }
 
 // profileRef resolves a reference; an empty namespace means the decision's own.
@@ -366,6 +376,9 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 			if req.ID == CheckDecisionKeyCorrelation {
 				return s.decisionKeyResult(req, Unknown, message)
 			}
+			if req.ID == CheckSchedulerNamePresence && len(s.unattributed) > 0 {
+				message += "; " + s.excludedSchedulerMessage()
+			}
 			return outcome(req, Unknown, message)
 		}
 		return outcome(req, Unknown, "No PlacementDecision to verify; publish at least one decision before running")
@@ -374,63 +387,116 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	case CheckReferenceResolution:
 		return checkReferences(req, s)
 	case CheckReferenceUniqueness:
-		return checkUniqueReferences(req, s.groups)
+		return checkUniqueReferences(req, s)
 	case CheckDecisionKeyCorrelation:
 		return checkDecisionKeys(req, s)
 	case CheckDecisionIndexOrdering:
-		return checkIndexOrdering(req, s.groups, s.indexPrefixes)
+		return s.checkIndexOrdering(req)
 	case CheckPlacementKeyPresence:
-		return checkPlacementKeys(req, s.groups)
+		return s.checkPlacementKeys(req)
 	case CheckSliceNameMatchesIndex:
 		return checkSliceNames(req, s)
 	case CheckSchedulerNamePresence:
-		return checkSchedulerNames(req, s.decisions, s.schedulerName)
+		return s.checkSchedulerNames(req)
 	case CheckDecisionReasonPresence:
-		return checkDecisionReasons(req, s.decisions)
+		return s.checkDecisionReasons(req)
 	}
 	return outcome(req, Unknown, "No check implemented for "+req.ID)
 }
 
+func (s decisionSnapshot) sliceSource(d cp.PlacementDecision) string {
+	if s.schedulerName != "" && strings.TrimSpace(d.SchedulerName) != "" && d.SchedulerName != s.schedulerName {
+		return fmt.Sprintf("%s (scheduler %q)", sliceName(d), d.SchedulerName)
+	}
+	return sliceName(d)
+}
+
 func checkReferences(req Requirement, s decisionSnapshot) TestResult {
-	missing := []string{}
+	var messages []string
+	state := Passed
 	for _, d := range s.decisions {
+		var missing, unavailable []string
 		for _, e := range d.Decisions {
 			ref := profileRef(d, e)
-			if _, unlisted := s.profileErrors[ref.Namespace]; !unlisted && !s.profiles[ref] {
-				missing = append(missing, sliceName(d)+" references "+ref.String())
+			if s.profileErrors[ref.Namespace] != nil {
+				unavailable = append(unavailable, ref.Namespace)
+			} else if !s.unlisted[ref.Namespace] && !s.profiles[ref] {
+				missing = append(missing, ref.String())
 			}
 		}
-	}
-	if len(missing) > 0 {
-		slices.Sort(missing)
-		return outcome(req, Failed, "No such ClusterProfile: "+strings.Join(slices.Compact(missing), ", "))
+		if len(missing) == 0 && len(unavailable) == 0 {
+			continue
+		}
+		// Attribute the failed lookups once per slice and report each
+		// namespace's API error once below, even for shared references.
+		message := s.sliceSource(d)
+		if len(missing) > 0 {
+			slices.Sort(missing)
+			message = "No such ClusterProfile: " + message + " references " + strings.Join(slices.Compact(missing), ", ")
+			state = Failed
+		}
+		if len(unavailable) > 0 {
+			slices.Sort(unavailable)
+			message += " (unverified references in " + strings.Join(slices.Compact(unavailable), ", ") + ")"
+		}
+		messages = append(messages, message)
 	}
 	if len(s.profileErrors) > 0 {
-		reasons := []string{}
+		reasons := make([]string, 0, len(s.profileErrors))
 		for _, namespace := range slices.Sorted(maps.Keys(s.profileErrors)) {
 			reasons = append(reasons, namespace+": "+s.profileErrors[namespace].Error())
 		}
-		return outcome(req, Unknown, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
+		messages = append(messages, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
+		if state != Failed {
+			state = Unknown
+		}
 	}
-	return outcome(req, Passed, "")
+	if n := len(s.unlisted); n > 0 {
+		messages = append(messages, fmt.Sprintf("Skipped %d reference namespaces after interruption", n))
+		if state != Failed {
+			state = Unknown
+		}
+	}
+	return outcome(req, state, strings.Join(messages, "; "))
 }
 
-func checkUniqueReferences(req Requirement, groups []decisionGroup) TestResult {
+func checkUniqueReferences(req Requirement, s decisionSnapshot) TestResult {
 	duplicates := []string{}
-	for _, g := range groups {
-		listedIn := map[types.NamespacedName]string{}
-		for _, d := range g.slices {
+	for _, g := range s.groups {
+		// Store the first index for each target. Only duplicates need
+		// source lists, and publisher names appear once per affected slice.
+		first := map[types.NamespacedName]int{}
+		repeated := map[string][]string{}
+		var publishers []string
+		involved := map[int]bool{}
+		for i, d := range g.slices {
 			for _, e := range d.Decisions {
 				ref := profileRef(d, e)
-				if first, ok := listedIn[ref]; ok {
-					duplicates = append(
-						duplicates,
-						fmt.Sprintf("%s lists %s more than once (%s, %s)", g.name(), ref, first, sliceName(d)),
-					)
+				prev, seen := first[ref]
+				if !seen {
+					first[ref] = i
 					continue
 				}
-				listedIn[ref] = sliceName(d)
+				involved[prev], involved[i] = true, true
+				target := ref.String()
+				if repeated[target] == nil {
+					repeated[target] = []string{sliceName(g.slices[prev])}
+				}
+				repeated[target] = append(repeated[target], sliceName(d))
 			}
+		}
+		for _, target := range slices.Sorted(maps.Keys(repeated)) {
+			sources := strings.Join(slices.Compact(repeated[target]), ", ")
+			duplicates = append(duplicates, fmt.Sprintf("%s lists %s more than once (%s)", g.name(), target, sources))
+		}
+		for _, i := range slices.Sorted(maps.Keys(involved)) {
+			d := g.slices[i]
+			if source := s.sliceSource(d); source != sliceName(d) {
+				publishers = append(publishers, source)
+			}
+		}
+		if len(publishers) != 0 {
+			duplicates = append(duplicates, "Other publishers: "+strings.Join(publishers, ", "))
 		}
 	}
 	if len(duplicates) > 0 {
@@ -454,15 +520,15 @@ func checkDecisionKeys(req Requirement, s decisionSnapshot) TestResult {
 			gaps[key] = true
 		}
 	}
-	state, messages := Passed, violations
-	switch {
-	case len(violations) > 0:
+	state := Passed
+	if len(violations) > 0 {
 		state = Failed
-	case len(gaps) > 0:
+	} else if len(gaps) > 0 {
 		state = Skipped
-		for _, key := range slices.Sorted(maps.Keys(gaps)) {
-			messages = append(messages, fmt.Sprintf("Cannot verify index %d for decision-key %q", s.indexPrefixes[key], key))
-		}
+	}
+	messages := violations
+	for _, key := range slices.Sorted(maps.Keys(gaps)) {
+		messages = append(messages, fmt.Sprintf("Cannot verify index %d for decision-key %q", s.indexPrefixes[key], key))
 	}
 	return s.decisionKeyResult(req, state, strings.Join(messages, "; "))
 }
@@ -490,11 +556,15 @@ func (s decisionSnapshot) decisionKeyResult(req Requirement, state Outcome, mess
 	if message != "" {
 		message += "; "
 	}
-	message += fmt.Sprintf("Excluded %d from the selection because schedulerName was missing", len(s.unattributed))
+	message += s.excludedSchedulerMessage()
 	if len(names) > 0 {
 		message += "; indexed slices relevant to the key check: " + strings.Join(names, ", ")
 	}
 	return outcome(req, state, message)
+}
+
+func (s decisionSnapshot) excludedSchedulerMessage() string {
+	return fmt.Sprintf("Excluded %d PlacementDecision slices with no attributable scheduler", len(s.unattributed))
 }
 
 func indexInPrefix(index string, length int) bool {
@@ -541,11 +611,11 @@ func (s decisionSnapshot) observedIndexPrefixes() map[string]int {
 	return prefixes
 }
 
-func checkIndexOrdering(req Requirement, groups []decisionGroup, prefixes map[string]int) TestResult {
+func (s decisionSnapshot) checkIndexOrdering(req Requirement) TestResult {
 	var problems, incomplete []string
 	observedSequence := false
-	for _, g := range groups {
-		uses, issues, gap := checkRevisionIndexes(g, prefixes[g.key])
+	for _, g := range s.groups {
+		uses, issues, gap := s.checkRevisionIndexes(g)
 		if !uses {
 			continue
 		}
@@ -558,7 +628,11 @@ func checkIndexOrdering(req Requirement, groups []decisionGroup, prefixes map[st
 		}
 	}
 	if len(problems) > 0 {
-		return outcome(req, Failed, "Inconsistent when observed: "+strings.Join(problems, "; "))
+		message := "Inconsistent when observed: " + strings.Join(problems, "; ")
+		if len(incomplete) > 0 {
+			message += "; Unverified: " + strings.Join(incomplete, "; ")
+		}
+		return outcome(req, Failed, message)
 	}
 	if len(incomplete) > 0 {
 		return outcome(req, Skipped, strings.Join(incomplete, "; "))
@@ -570,7 +644,8 @@ func checkIndexOrdering(req Requirement, groups []decisionGroup, prefixes map[st
 }
 
 // checkRevisionIndexes distinguishes an observed violation from a gap accounted for by another revision.
-func checkRevisionIndexes(g decisionGroup, observedPrefix int) (uses bool, problems []string, incomplete string) {
+func (s decisionSnapshot) checkRevisionIndexes(g decisionGroup) (uses bool, problems []string, incomplete string) {
+	observedPrefix := s.indexPrefixes[g.key]
 	byIndex := map[string][]string{}
 	withinPrefix := true
 	for _, d := range g.slices {
@@ -579,11 +654,12 @@ func checkRevisionIndexes(g decisionGroup, observedPrefix int) (uses bool, probl
 		index := decimalIndex(value)
 		switch {
 		case !present:
-			problems = append(problems, sliceName(d)+" has no decision-index")
+			problems = append(problems, s.sliceSource(d)+" has no decision-index")
 		case index == "":
-			problems = append(problems, fmt.Sprintf("%s has decision-index %q, not a non-negative integer", sliceName(d), value))
+			problems = append(problems, fmt.Sprintf("%s has decision-index %q, not a non-negative integer",
+				s.sliceSource(d), value))
 		default:
-			byIndex[index] = append(byIndex[index], sliceName(d))
+			byIndex[index] = append(byIndex[index], s.sliceSource(d))
 			withinPrefix = withinPrefix && indexInPrefix(index, observedPrefix)
 		}
 	}
@@ -592,28 +668,32 @@ func checkRevisionIndexes(g decisionGroup, observedPrefix int) (uses bool, probl
 			problems = append(problems, fmt.Sprintf("decision-index %s is on %s", index, strings.Join(names, ", ")))
 		}
 	}
-	if missing := firstMissingIndex(byIndex); missing < len(byIndex) {
-		if g.key == "" {
-			problems = append(problems, "cannot identify earlier slices without a decision-key")
-		} else if withinPrefix {
-			incomplete = fmt.Sprintf("index %d is visible only in another revision", missing)
+	missing := firstMissingIndex(byIndex)
+	if missing == len(byIndex) {
+		return uses, problems, ""
+	}
+	if g.key == "" {
+		return uses, append(problems, "cannot identify earlier slices without a decision-key"), ""
+	}
+	// A gap explained by another revision and a later gap in the
+	// combined sequence can coexist. Report the first of each kind.
+	if missing < observedPrefix {
+		incomplete = fmt.Sprintf("index %d is visible only in another revision", missing)
+	}
+	if !withinPrefix {
+		if observedPrefix == 0 {
+			problems = append(problems, "slice 0 is missing from the observed decision")
 		} else {
-			// Earlier gaps in this revision may already be visible elsewhere under the same key.
-			missing = max(missing, observedPrefix)
-			if missing == 0 {
-				problems = append(problems, "slice 0 is missing from the observed decision")
-			} else {
-				problems = append(problems, fmt.Sprintf("decision-index %d is missing", missing))
-			}
+			problems = append(problems, fmt.Sprintf("decision-index %d is missing", observedPrefix))
 		}
 	}
 	return uses, problems, incomplete
 }
 
-func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
+func (s decisionSnapshot) checkPlacementKeys(req Requirement) TestResult {
 	missing, mixed := []string{}, []string{}
 	observed := false
-	for _, g := range groups {
+	for _, g := range s.groups {
 		if !slices.ContainsFunc(g.slices, func(d cp.PlacementDecision) bool {
 			_, present := d.Labels[cp.PlacementKeyLabel]
 			return present
@@ -622,19 +702,24 @@ func checkPlacementKeys(req Requirement, groups []decisionGroup) TestResult {
 		}
 		observed = true
 		values := map[string]bool{}
+		var sources []string
 		for _, d := range g.slices {
 			if key := d.Labels[cp.PlacementKeyLabel]; key != "" {
 				values[key] = true
+				sources = append(sources, fmt.Sprintf("%s=%q", s.sliceSource(d), key))
 			} else {
-				missing = append(missing, sliceName(d))
+				missing = append(missing, s.sliceSource(d))
 			}
 		}
 		if len(values) > 1 {
-			mixed = append(mixed, fmt.Sprintf("%s has placement-key values %s",
-				g.name(), strings.Join(slices.Sorted(maps.Keys(values)), ", ")))
+			mixed = append(mixed, fmt.Sprintf("%s has placement-key values %s (%s)",
+				g.name(), strings.Join(slices.Sorted(maps.Keys(values)), ", "), strings.Join(sources, ", ")))
 		}
 	}
 	if len(mixed) > 0 {
+		if len(missing) > 0 {
+			mixed = append(mixed, "Missing placement-key on: "+strings.Join(missing, ", "))
+		}
 		return outcome(req, Failed, strings.Join(mixed, "; "))
 	}
 	if !observed {
@@ -648,7 +733,9 @@ func checkSliceNames(req Requirement, s decisionSnapshot) TestResult {
 	checkedAny := false
 	bases := map[sliceGroupID][]cp.PlacementDecision{}
 	for _, g := range s.groups {
-		var base, firstName string
+		var base string
+		var names []string
+		differentBases := false
 		for _, d := range g.slices {
 			prefix, suffix := splitSliceName(d.Name)
 			label, labeled := d.Labels[cp.DecisionIndexLabel]
@@ -657,7 +744,7 @@ func checkSliceNames(req Requirement, s decisionSnapshot) TestResult {
 			}
 			checkedAny = true
 			if suffix == "" || labeled && suffix != decimalIndex(label) {
-				name := sliceName(d)
+				name := s.sliceSource(d)
 				if labeled {
 					name += " (decision-index " + label + ")"
 				}
@@ -668,16 +755,19 @@ func checkSliceNames(req Requirement, s decisionSnapshot) TestResult {
 			}
 			bases[sliceGroupID{prefix, g.revision}] = nil
 			if base == "" {
-				base, firstName = prefix, sliceName(d)
-			} else if prefix != base {
-				mismatched = append(mismatched, fmt.Sprintf("%s and %s use different name bases", firstName, sliceName(d)))
+				base = prefix
 			}
+			names = append(names, s.sliceSource(d))
+			differentBases = differentBases || prefix != base
+		}
+		if differentBases {
+			mismatched = append(mismatched, strings.Join(names, ", ")+" use different name bases")
 		}
 	}
 
 	// A consumer sees all names sharing a selected base and revision.
 	// For example, job-0 and job-00 collide even if one has no key.
-	nameByIndex := map[sliceGroupID]string{}
+	namesByIndex := map[sliceGroupID][]string{}
 	for _, d := range s.namespaceDecisions {
 		prefix, suffix := splitSliceName(d.Name)
 		if suffix == "" {
@@ -689,32 +779,42 @@ func checkSliceNames(req Requirement, s decisionSnapshot) TestResult {
 		}
 		bases[id] = append(bases[id], d)
 		position := sliceGroupID{prefix + "-" + suffix, id.revision}
-		if first, found := nameByIndex[position]; found {
-			mismatched = append(mismatched, fmt.Sprintf("%s and %s both name index %s", first, sliceName(d), suffix))
-		} else {
-			nameByIndex[position] = sliceName(d)
+		namesByIndex[position] = append(namesByIndex[position], s.sliceSource(d))
+	}
+	for position, names := range namesByIndex {
+		if len(names) < 2 {
+			continue
 		}
+		_, index := splitSliceName(position.value)
+		mismatched = append(mismatched, fmt.Sprintf("%s name index %s", strings.Join(names, ", "), index))
 	}
 	for id, siblings := range bases {
 		if len(siblings) < 2 {
 			continue
 		}
-		if conflict := nameBaseConflict(siblings, id.value); conflict != "" {
+		if conflict := s.nameBaseConflict(siblings, id.value); conflict != "" {
 			mismatched = append(mismatched, conflict)
-			continue
 		}
 		for _, d := range siblings {
 			if d.Labels[cp.DecisionKeyLabel] == "" {
-				unverified = append(unverified, sliceName(d))
+				unverified = append(unverified, s.sliceSource(d))
 			}
 		}
 	}
-	if len(mismatched) > 0 {
-		return unmet(req, "Inconsistent slice name: ", mismatched)
-	}
+	var missingKeys string
 	if len(unverified) > 0 {
 		slices.Sort(unverified)
-		return outcome(req, Skipped, "Missing decision-key on slices sharing a name base: "+strings.Join(unverified, ", "))
+		missingKeys = "Missing decision-key on slices sharing a name base: " + strings.Join(unverified, ", ")
+	}
+	if len(mismatched) > 0 {
+		result := unmet(req, "Inconsistent slice name: ", mismatched)
+		if missingKeys != "" {
+			result.Message += "; " + missingKeys
+		}
+		return result
+	}
+	if missingKeys != "" {
+		return outcome(req, Skipped, missingKeys)
 	}
 	if !checkedAny {
 		return outcome(req, Skipped, "Only unindexed single-slice decisions with plain names were observed")
@@ -724,13 +824,13 @@ func checkSliceNames(req Requirement, s decisionSnapshot) TestResult {
 
 // Without a common decision-key, distinct workload labels can still prove
 // that a consumer grouping by name would combine different decisions.
-func nameBaseConflict(siblings []cp.PlacementDecision, base string) string {
+func (s decisionSnapshot) nameBaseConflict(siblings []cp.PlacementDecision, base string) string {
 	for _, label := range []string{cp.DecisionKeyLabel, cp.PlacementKeyLabel} {
 		byValue := map[string][]string{}
 		unkeyed := false
 		for _, d := range siblings {
 			if value := d.Labels[label]; value != "" {
-				byValue[value] = append(byValue[value], sliceName(d))
+				byValue[value] = append(byValue[value], s.sliceSource(d))
 				unkeyed = unkeyed || d.Labels[cp.DecisionKeyLabel] == ""
 			}
 		}
@@ -757,33 +857,37 @@ func splitSliceName(name string) (base, index string) {
 	return name[:cut], decimalIndex(name[cut+1:])
 }
 
-func checkSchedulerNames(req Requirement, decisions []cp.PlacementDecision, scheduler string) TestResult {
+func (s decisionSnapshot) checkSchedulerNames(req Requirement) TestResult {
 	var missing, others []string
-	for _, d := range decisions {
+	for _, d := range s.decisions {
 		if strings.TrimSpace(d.SchedulerName) == "" {
 			missing = append(missing, sliceName(d))
-		} else if scheduler != "" && d.SchedulerName != scheduler {
+		} else if s.schedulerName != "" && d.SchedulerName != s.schedulerName {
 			others = append(others, fmt.Sprintf("%s (%q)", sliceName(d), d.SchedulerName))
 		}
 	}
 	result := unmet(req, "Not reported on: ", missing)
-	if len(others) > 0 {
-		note := "Selected revisions also include other scheduler names: " + strings.Join(others, ", ")
-		if result.Message != "" {
-			result.Message += ". "
-		}
-		result.Message += note
+	var notes []string
+	if result.Message != "" {
+		notes = append(notes, result.Message)
 	}
+	if len(others) > 0 {
+		notes = append(notes, "Selected revisions also include other scheduler names: "+strings.Join(others, ", "))
+	}
+	if len(s.unattributed) > 0 {
+		notes = append(notes, s.excludedSchedulerMessage())
+	}
+	result.Message = strings.Join(notes, ". ")
 	return result
 }
 
-func checkDecisionReasons(req Requirement, decisions []cp.PlacementDecision) TestResult {
+func (s decisionSnapshot) checkDecisionReasons(req Requirement) TestResult {
 	missing := []string{}
 	entries := 0
-	for _, d := range decisions {
+	for _, d := range s.decisions {
 		entries += len(d.Decisions)
 		if slices.ContainsFunc(d.Decisions, func(e cp.ClusterDecision) bool { return strings.TrimSpace(e.Reason) == "" }) {
-			missing = append(missing, sliceName(d))
+			missing = append(missing, s.sliceSource(d))
 		}
 	}
 	if entries == 0 {

@@ -485,6 +485,69 @@ func TestUnitSecondProfilePreservesListTimeout(t *testing.T) {
 	}
 }
 
+func TestUnitReferenceLookupsRetainIndependentFailures(t *testing.T) {
+	d := sampleDecision("d", testScheduler)
+	d.Decisions = nil
+	for _, ns := range []string{"denied", "missing", "slow", "stopped", "unused-a", "unused-b"} {
+		d.Decisions = append(d.Decisions, cp.ClusterDecision{
+			ClusterProfileRef: cp.ClusterProfileReference{Namespace: ns, Name: "one"},
+		})
+	}
+	o, _, c := decisionOptions(t, d)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("caller aborted lookup")
+	c.PrependReactor("list", testProfileResource, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		switch a.GetNamespace() {
+		case "denied":
+			return true, nil, errors.New("access denied")
+		case "slow":
+			return true, nil, os.ErrDeadlineExceeded
+		case "stopped":
+			cancel(cause)
+			return true, nil, cause
+		default:
+			return false, nil, nil
+		}
+	})
+	r, err := Run(ctx, o)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, os.ErrDeadlineExceeded) ||
+		!errors.Is(err, context.Canceled) || !errors.Is(err, cause) || strings.Contains(err.Error(), "denied") {
+		t.Fatalf("lost reference lookup error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "skipped 2") || strings.Contains(err.Error(), "unused-") {
+		t.Fatalf("unattempted namespaces should be summarized: %v", err)
+	}
+	check := findResult(t, r, CheckReferenceResolution)
+	if check.Outcome != Failed || !strings.Contains(check.Message, "missing/one") ||
+		!strings.Contains(check.Message, "access denied") || !strings.Contains(check.Message, "slow") ||
+		!strings.Contains(check.Message, cause.Error()) ||
+		strings.Contains(check.Message, "unused-") {
+		t.Fatalf("lost reference evidence: %v", check)
+	}
+}
+
+func TestUnitReferenceLookupStopsAtRateLimitDeadline(t *testing.T) {
+	d := sampleDecision("d", testScheduler)
+	d.Decisions = nil
+	for _, ns := range []string{"first", "second", "third"} {
+		d.Decisions = append(d.Decisions, cp.ClusterDecision{
+			ClusterProfileRef: cp.ClusterProfileReference{Namespace: ns, Name: "member"},
+		})
+	}
+	o, _, c := decisionOptions(t, d)
+	calls := 0
+	c.PrependReactor("list", testProfileResource, func(clienttesting.Action) (bool, runtime.Object, error) {
+		calls++
+		return true, nil, errors.New("rate: Wait(n=1) would exceed context deadline")
+	})
+	r, err := Run(t.Context(), o)
+	if calls != 1 || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "skipped 2") ||
+		findResult(t, r, CheckReferenceResolution).Outcome != Unknown {
+		t.Fatalf("requests=%d, result=%s err=%v", calls, r.Result, err)
+	}
+}
+
 func TestUnitReferenceLookupCannotWaitPastDeadline(t *testing.T) {
 	o, _, _ := decisionOptions(t)
 	server := observationServer(t, func(w http.ResponseWriter, r *http.Request) bool {

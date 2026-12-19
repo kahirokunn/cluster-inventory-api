@@ -502,20 +502,61 @@ func observationContextError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	// A request can time out independently of a caller's cancellation.
+	if !errors.Is(err, context.DeadlineExceeded) &&
+		(anyRequestError(err, context.Cause(ctx), requestTimedOut) || rateLimitExceedsDeadline(ctx, err)) {
+		err = fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
+	}
+	// net/http can return the caller's cancellation cause instead of
+	// ctx.Err(). Preserve the completed request, cancellation and cause.
+	if stopped := ctx.Err(); stopped != nil {
+		if !errors.Is(err, stopped) {
+			err = errors.Join(err, stopped)
+		}
+		if cause := context.Cause(ctx); !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+		return err
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	// client-go wraps an untyped x/time/rate error when even the next
-	// token would arrive too late. The context is still live at this point.
-	// A retry can wrap the limiter error with the previous attempt's error.
-	if _, ok := ctx.Deadline(); ok {
-		for cause := err; cause != nil; cause = errors.Unwrap(cause) {
-			if cause.Error() == "rate: Wait(n=1) would exceed context deadline" {
-				return fmt.Errorf("%v: %w", err, context.DeadlineExceeded)
-			}
+	return nil
+}
+
+func requestTimedOut(err error) bool {
+	if _, ok := err.(apierrors.APIStatus); ok {
+		return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err)
+	}
+	timeout, ok := err.(interface{ Timeout() bool })
+	return ok && timeout.Timeout()
+}
+
+// A request can wrap or join multiple failures. Looking at only the
+// first status or the outermost Timeout method can hide a later cause.
+// Ignore the caller's cancellation cause and wrappers that forward it
+// (such as url.Error.Timeout), but still visit independent sibling errors.
+func anyRequestError(err, cancelCause error, match func(error) bool) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if match(err) && !errors.Is(cancelCause, err) && !errors.Is(err, cancelCause) {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), func(child error) bool {
+				return anyRequestError(child, cancelCause, match)
+			})
 		}
 	}
-	return nil
+	return false
+}
+
+func rateLimitExceedsDeadline(ctx context.Context, err error) bool {
+	// client-go wraps an untyped x/time/rate error when even the next
+	// token would arrive too late. The context is still live at this point.
+	_, bounded := ctx.Deadline()
+	return bounded && anyRequestError(err, context.Cause(ctx), func(e error) bool {
+		return e.Error() == "rate: Wait(n=1) would exceed context deadline"
+	})
 }
 
 // readNamespace fails setup when a selected namespace is missing. Forbidden is
