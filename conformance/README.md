@@ -281,6 +281,13 @@ one revision still fail.
 
 Omit both selectors to run only the ClusterProfile producer. Setting
 `--decision-namespace` or `--scheduler-name` alone does not select PlacementDecision.
+`TestConformance` rejects positional arguments. Go stops parsing flags at
+the first one, so pass each list as one argument, for example
+`--apis=ClusterProfile,PlacementDecision`. The test rejects a separate
+value starting with `--`, a registered flag such as `-context=local`, or
+a help flag such as `-h` or `-help`. This also covers custom Go flags
+registered by the test binary. Use `=` to pass a literal value that looks
+like a flag, as in `--mode=--context=local` or `--extra-arg=--verbose`.
 An empty `--apis`, `--profiles` or `--report-format` list fails the run, as do unknown
 APIs, profiles, or features. A claimed feature must belong to a selected profile.
 An empty `--supported-features` list claims no optional capabilities.
@@ -332,10 +339,48 @@ import (
 	"sigs.k8s.io/cluster-inventory-api/conformance"
 )
 
+func TestMain(m *testing.M) {
+	conformance.RegisterPlacementDecisionFlags()
+	m.Run()
+}
+
 func TestClusterInventoryConformance(t *testing.T) {
 	conformance.TestConformance(t)
 }
 ```
+
+Importing the suite registers the ClusterProfile and shared flags on
+`flag.CommandLine`. Redeclaring a flag such as `--namespace` or
+`--kubeconfig` on that set after import causes a Go flag redefinition
+panic. Reuse the registered flags or bind your own on a separate FlagSet.
+Go parses [shared flags](#suite-level-options) even when the test filter
+excludes conformance. Invalid flag values such as `--kubeconfig=` stop
+the whole test binary before any test runs.
+If a framework owns `--kubeconfig`, `TestConformance`
+reads its current path after `TestMain` setup.
+If setup calls controller-runtime's `GetConfig()`, pass that same REST
+configuration in `Options.Config` to `RunConformance`. A controller-runtime
+import that finds an existing `--kubeconfig` flag can copy its default
+before parsing and miss a later explicit path.
+
+For PlacementDecision tests, call `RegisterPlacementDecisionFlags` in
+`TestMain` before `flag.Set`, `pflag.AddGoFlagSet`, parsing flags or calling
+`m.Run()`.
+Importing the suite alone leaves `--decision-namespace` and
+`--scheduler-name` available to the scheduler.
+If `--scheduler-name` or `--decision-namespace` already exists,
+`TestConformance` uses its parsed value, including its default when omitted.
+For custom scheduler flags, the suite reads a string (including named
+string types) from `flag.Getter` when available. Otherwise, `String()`
+must expose the selection. Without registration, an unreadable flag can
+stop a PlacementDecision run even if omitted. The suite cannot tell
+whether another parser set the flag.
+For `flag.Func` callbacks, registration captures
+the argument, including an explicit empty scheduler name.
+Leave Go test argument parsing to `m.Run()` as shown above.
+If your test binary handles positional arguments or uses a different
+parser, pass explicit options to `RunConformance(t, options)`. Omit
+`TestMain` for ClusterProfile-only tests.
 
 Run this test with `go test -count=1 -run '^TestClusterInventoryConformance$' -v .`,
 passing the observer flags after `-args` as in [Running Tests](#running-tests).
@@ -372,8 +417,51 @@ An excluded profile needs no namespace.
 The PlacementDecision profile only lists referenced ClusterProfiles when
 the reference resolution check runs.
 
-`RegisterFlags` configures an independent `flag.FlagSet`. The `TestConformance`
-entry point uses observer flags registered on `flag.CommandLine` at import time.
+For an independent `flag.FlagSet`, `RegisterFlags` binds both profiles.
+Define any custom scheduler flags first so the suite can reuse them.
+To share a single `--kubeconfig` path with controller-runtime, call its
+`config.RegisterFlags(fs)` before
+`conformance.RegisterFlags(fs, &o)` so both clients receive the parsed path.
+When the flag is omitted, a non-empty `Options.Kubeconfig` takes precedence
+over the existing flag default for the suite. Either path takes precedence
+over `KUBECONFIG`. Register before parsing so the suite receives the value
+even when a callback owns the flag. A custom `--kubeconfig` value must
+return a single path as a string from `Get()` or, if unavailable,
+from `String()`. Handle parsing errors before running the suite.
+
+For example, `--mode --context=missing` fails during parsing so the
+command cannot silently use the default context. Both `flag` and `pflag`
+pass only the value to `RegisterFlags` callbacks. The suite rejects
+values beginning with `--`, help flags and registered single-dash flags
+even with `=`. To use one literally,
+set the field directly, for example `options.Implementation.Mode = "--help"`.
+The command must check leftover positional arguments and validate its own
+unrelated flags and pflag shorthands. A Go flag set cannot see flags
+registered only on the pflag set.
+
+Registering after parsing can lose the distinction between an omitted flag
+and an explicit default, especially with pflag. In that case the suite
+rejects a blank or unreadable shared kubeconfig even if omitted, or a default that could
+override a different path or selector in `Options`. This also applies with
+injected clients. To reuse a path saved by an earlier callback, set
+`Options.Kubeconfig` after registration.
+
+For a standalone command using pflag, register the suite on an independent
+Go flag set as below. Call `AddGoFlagSet(fs)` after registration and before
+parsing. Use a destination without overlapping flag names and leave
+`flag.CommandLine` separate. pflag keeps the first binding for each name.
+A stale binding can leave the suite using the default cluster or an empty
+scheduler filter. Individual `AddGoFlag` calls do not mark the Go flag set as
+parsed. Late registration cannot detect a callback or an explicit default
+in that case. Pass the populated options to `Run` or `RunAll`.
+
+```go
+var options conformance.Options
+fs := flag.NewFlagSet("scheduler", flag.ContinueOnError)
+conformance.RegisterFlags(fs, &options)
+flags := pflag.NewFlagSet("scheduler", pflag.ContinueOnError)
+flags.AddGoFlagSet(fs)
+```
 
 ### Interpreting Results
 
@@ -431,7 +519,7 @@ the binary if it differs from the build output directory. Execute it with Go
 test flags followed by observer options:
 
 ```sh
-"$CONFORMANCE_BIN_DIR/conformance.test" -test.run '^TestConformance$' -test.v \
+"$CONFORMANCE_BIN_DIR/conformance.test" -test.run='^TestConformance$' -test.v \
     --kubeconfig /absolute/path/hub.kubeconfig \
     --context inventory-hub \
     --namespace fleet-system \

@@ -24,6 +24,10 @@ import (
 	"sigs.k8s.io/cluster-inventory-api/conformance"
 )
 
+func init() {
+	conformance.RegisterPlacementDecisionFlags()
+}
+
 func TestConformance(t *testing.T) {
 	conformance.TestConformance(t)
 }

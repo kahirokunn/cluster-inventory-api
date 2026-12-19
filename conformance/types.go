@@ -228,6 +228,13 @@ type Options struct {
 	Timeout           time.Duration
 	Kubernetes        kubernetes.Interface
 	ClusterInventory  cpclient.Interface
+
+	// An explicit flag may be empty or owned by an already parsed callback.
+	// Neither case should select the default cluster.
+	invalidKubeconfigFlag bool
+	// A previously set callback may have lost its scheduler filter.
+	unreadableSchedulerName     bool
+	unreadableDecisionNamespace bool
 }
 
 // profile holds what differs between conformance profiles. The runner, report
