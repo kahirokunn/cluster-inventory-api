@@ -20,7 +20,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -153,7 +155,8 @@ var catalog = []Requirement{
 
 var catalogDigest = digestOf(catalog)
 
-// digestOf fingerprints a catalog so a report can only be validated by the suite that wrote it.
+// digestOf identifies the requirements in a report. The suite revision
+// identifies the implementation that evaluated them.
 func digestOf(c []Requirement) func() string {
 	return sync.OnceValue(func() string {
 		data, _ := json.Marshal(c)
@@ -179,7 +182,17 @@ var clusterProfileProducer = profile{
 			ObservedProfiles:   []ObjectReference{},
 		}
 	},
-	validateEnvironment: func(e Environment) error { return validateInventory(e.InventoryNamespace, e.ExpectedClusters) },
+	validateEnvironment: func(e Environment) error {
+		if e.DecisionNamespace != "" || e.SchedulerName != "" || len(e.ObservedDecisions) != 0 {
+			return errors.New("ClusterProfile report contains PlacementDecision environment data")
+		}
+		// The filter matches the spec field. Objects created through
+		// v1alpha1 can have manager names that are invalid label values.
+		if e.ClusterManager != "" && strings.TrimSpace(e.ClusterManager) == "" {
+			return errors.New("cluster-manager cannot contain only whitespace")
+		}
+		return validateInventory(e.InventoryNamespace, e.ExpectedClusters)
+	},
 	observed: func(e Environment) (string, string, []ObjectReference) {
 		return "profile", e.InventoryNamespace, e.ObservedProfiles
 	},

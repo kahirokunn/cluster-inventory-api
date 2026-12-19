@@ -171,9 +171,11 @@ at the time of the run.
 | Implementation and suite versions, full source commits, and clean source state | Identifies fixed test inputs |
 | Organization, project, operating mode, URL, contacts, and reproduction reference | Identifies the implementation and how to reproduce the run |
 | Specification and API revisions match the catalog | Prevents comparing different contracts as equivalent |
-| Every catalog check appears once with unchanged requirement metadata | Prevents checks from being omitted or redefined |
+| Every catalog check appears once with unchanged requirement metadata and none excluded by a test filter | Prevents checks from being omitted or redefined |
 | Outcomes, counts, and aggregate results agree | Prevents unsuccessful checks from being presented as successful |
-| Observed Kubernetes version, and the ClusterProfile or PlacementDecision object references the run observed | Identifies the observed environment and snapshot |
+| Kubernetes version and object references for the selected profile only, with distinct names and UIDs | Identifies the observed environment and snapshot |
+| A positive `expectedClusters` equals the number of observed ClusterProfiles or, with a manager filter, is at most that number. | The snapshot includes profiles from other managers |
+| The ordering check needs at least two slices to pass. The naming check needs an indexed name. If both pass, names include indexes 0 and 1 with the same base. | The observed names must support the reported slice checks |
 | Result is `success` or `partial` | Excludes failed and undetermined runs |
 
 Only `success` denotes conformance for Required checks and all claimed features.

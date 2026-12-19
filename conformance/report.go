@@ -37,6 +37,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 )
 
@@ -161,27 +162,82 @@ func validateSubmission(r ConformanceReport, p profile) error {
 	if err := validateMetadata(r.Implementation, r.Suite.Source); err != nil {
 		return err
 	}
-	if r.Environment.KubernetesVersion == "" {
+	if strings.TrimSpace(r.Environment.KubernetesVersion) == "" {
 		return errors.New("observed Kubernetes version is required for submission")
 	}
 	if r.Result != Success && r.Result != Partial {
 		return fmt.Errorf("%s reports cannot be accepted as conformance submissions", r.Result)
 	}
+	for _, test := range r.Profiles[0].Tests {
+		if strings.TrimSpace(test.Message) == excludedByFilter {
+			return fmt.Errorf("submission cannot exclude check %s by test filter", test.ID)
+		}
+	}
 	kind, namespace, observed := p.observed(r.Environment)
 	if len(observed) == 0 {
 		return fmt.Errorf("submission must identify observed %ss", kind)
 	}
+	// Observations include the entire inventory, even when only one
+	// manager's profiles are counted by the representation check.
+	if n := r.Environment.ExpectedClusters; n > 0 &&
+		(n > len(observed) || r.Environment.ClusterManager == "" && n != len(observed)) {
+		return fmt.Errorf("expectedClusters %d is inconsistent with %d observed profiles", n, len(observed))
+	}
 	objects := map[types.NamespacedName]bool{}
+	uids := map[string]types.NamespacedName{}
 	for _, object := range observed {
 		key := types.NamespacedName{Namespace: object.Namespace, Name: object.Name}
-		if object.Namespace != namespace || object.Name == "" || object.UID == "" ||
-			object.ResourceVersion == "" ||
-			objects[key] {
+		if object.Namespace != namespace || len(validation.IsDNS1123Subdomain(object.Name)) != 0 ||
+			strings.TrimSpace(object.UID) == "" || strings.TrimSpace(object.ResourceVersion) == "" || objects[key] {
 			return fmt.Errorf("invalid observed %s %q", kind, key)
 		}
+		if first, ok := uids[object.UID]; ok {
+			return fmt.Errorf("observed %s UID %q is shared by %s and %s", kind, object.UID, first, key)
+		}
 		objects[key] = true
+		uids[object.UID] = key
+	}
+	if p.api == PlacementDecisionAPI {
+		return validateSliceEvidence(r.Profiles[0].Tests, observed)
 	}
 	return nil
+}
+
+// Reports retain object names but not decision labels. Check only the
+// evidence that a passing result necessarily leaves in those names.
+func validateSliceEvidence(tests []TestResult, observed []ObjectReference) error {
+	passed := func(id string) bool {
+		return slices.ContainsFunc(tests, func(t TestResult) bool { return t.ID == id && t.Outcome == Passed })
+	}
+	ordered := passed(CheckDecisionIndexOrdering)
+	if ordered && len(observed) < 2 {
+		return errors.New("passing index ordering requires at least two observed slices")
+	}
+	if !passed(CheckSliceNameMatchesIndex) {
+		return nil
+	}
+	// If both checks passed, at least one ordered revision must include
+	// indexes zero and one with a common name base.
+	first, second := map[string]bool{}, map[string]bool{}
+	for _, d := range observed {
+		base, index := splitSliceName(d.Name)
+		if index != "" && !ordered {
+			return nil
+		}
+		switch index {
+		case "0":
+			first[base] = true
+		case "1":
+			second[base] = true
+		}
+		if first[base] && second[base] {
+			return nil
+		}
+	}
+	if ordered {
+		return errors.New("passing slice names and ordering require a common base with indexes 0 and 1")
+	}
+	return errors.New("passing slice names require an observed numeric suffix")
 }
 
 func validateProfile(pr ProfileReport, p profile) error {

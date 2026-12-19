@@ -75,7 +75,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckReferenceUniqueness,
-		Description: "A decision lists each ClusterProfile at most once",
+		Description: "Each decision revision lists each ClusterProfile at most once across all its slices",
 		Level:       LevelMust,
 		Scope:       ScopeDecision,
 		Ref:         placementDecisionRef("summary"),
@@ -105,7 +105,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckSchedulerNamePresence,
-		Description: "schedulerName is reported",
+		Description: "Every selected slice reports a non-blank schedulerName",
 		Level:       LevelInformative,
 		Feature:     SchedulerName,
 		Scope:       ScopeDecision,
@@ -113,7 +113,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckDecisionReasonPresence,
-		Description: "Every decision entry reports a reason",
+		Description: "Every selected decision entry reports a non-blank reason",
 		Level:       LevelInformative,
 		Feature:     DecisionReason,
 		Scope:       ScopeDecision,
@@ -153,6 +153,12 @@ var placementDecisionProducer = profile{
 		}
 	},
 	validateEnvironment: func(e Environment) error {
+		if e.InventoryNamespace != "" || e.ClusterManager != "" || e.ExpectedClusters != 0 || len(e.ObservedProfiles) != 0 {
+			return errors.New("PlacementDecision report contains ClusterProfile environment data")
+		}
+		if e.SchedulerName != "" && strings.TrimSpace(e.SchedulerName) == "" {
+			return errors.New("scheduler-name cannot contain only whitespace")
+		}
 		if strings.TrimSpace(e.DecisionNamespace) == "" {
 			return errMissingDecisionNamespace
 		}
@@ -259,7 +265,7 @@ func selectSchedulerSlices(
 	matches := map[sliceGroupID]bool{}
 	for _, d := range decisions {
 		key := d.Labels[cp.DecisionKeyLabel]
-		if key != "" && (d.SchedulerName == scheduler || strings.TrimSpace(d.SchedulerName) != "") {
+		if key != "" && strings.TrimSpace(d.SchedulerName) != "" {
 			id := sliceGroupID{key, d.Labels[decisionRevisionLabel]}
 			matches[id] = matches[id] || d.SchedulerName == scheduler
 		}
