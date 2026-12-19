@@ -1065,6 +1065,21 @@ clusters:
 	}
 }
 
+func TestUnitCLIRejectsTimeoutBeforeObservation(t *testing.T) {
+	o, k, c := sampleOptions()
+	o.ReportDirectory = t.TempDir()
+	// Injected clients need no setup, so the expired deadline reaches the
+	// output checks without a client initialization error.
+	cause := errors.New("test deadline")
+	ctx, cancel := context.WithDeadlineCause(t.Context(), time.Unix(0, 0), cause)
+	defer cancel()
+	reports, err := runAll(ctx, defaults(o), true)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, cause) ||
+		len(reports) != 0 || len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+		t.Fatalf("timeout before observation produced %d reports, err=%v", len(reports), err)
+	}
+}
+
 func TestUnitRunAllSharesObservationDeadline(t *testing.T) {
 	var requests atomic.Int32
 	server := observationServer(t, func(w http.ResponseWriter, r *http.Request) bool {

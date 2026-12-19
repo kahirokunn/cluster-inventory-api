@@ -852,7 +852,12 @@ func selectChecks(o Options, selected []profile) ([]profileRun, error) {
 // It returns nil and an error for invalid inputs, client setup failures,
 // or cancellation before observation starts.
 func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
-	o := defaults(options)
+	return runAll(ctx, defaults(options), false)
+}
+
+// Only RunConformance writes files. RunAll does not require an accessible
+// output directory when a downstream caller consumes reports in memory.
+func runAll(ctx context.Context, o Options, checkOutput bool) ([]ConformanceReport, error) {
 	selected, err := selectProfiles(o)
 	if err != nil {
 		return nil, err
@@ -879,6 +884,17 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 	o, err = connect(ctx, o)
 	if err != nil {
 		return nil, err
+	}
+	if checkOutput {
+		dir := reportDirectoryPath(o.ReportDirectory)
+		if err := checkReportDirectory(dir); err != nil {
+			return nil, fmt.Errorf("prepare report directory: %w", err)
+		}
+		for _, p := range runs {
+			if _, err := reportBase(dir, o.ReportFormats, o.ReportPerAPI, p.api); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// Cancellation before observation is a setup failure even with injected
 	// clients. Once observation starts, keep diagnostics for every profile.
@@ -1136,15 +1152,15 @@ func RunConformance(t *testing.T, options Options) {
 		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
 		defer cancel()
 	}
-	reports, err := RunAll(ctx, o)
+	reports, err := runAll(ctx, o, true)
 	if err != nil && len(reports) == 0 {
-		t.Errorf("%v (no reports written, any existing files are from an earlier run)", err)
+		t.Errorf("%v (no reports written to %q, any existing files are from an earlier run)", err, o.ReportDirectory)
 		return
 	}
+	if writeErr := writeReports(o.ReportDirectory, o.ReportFormats, o.ReportPerAPI, reports); writeErr != nil {
+		t.Errorf("write conformance report: %v", writeErr)
+	}
 	for _, report := range reports {
-		if writeErr := WriteReports(o.ReportDirectory, o.ReportFormats, o.ReportPerAPI, report); writeErr != nil {
-			t.Errorf("write conformance report: %v", writeErr)
-		}
 		p := report.Profiles[0]
 		t.Logf("%s: %s (%d checks)", p.Name, report.Result, p.Statistics.Total)
 	}
