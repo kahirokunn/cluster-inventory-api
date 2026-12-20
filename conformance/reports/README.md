@@ -155,12 +155,30 @@ metadata, and recomputes counts and aggregate results. It accepts the catalog
 compiled into that suite; use the matching suite for a report from another
 catalog. Do not modify the report to make it pass validation.
 
-For PlacementDecision, `environment.observedDecisions` identifies the slices
-selected for reference checks. See [PlacementDecision selection](../README.md#placementdecision-producer)
-for how other slices affect index gaps and naming conflicts.
-The validator checks the recorded results and references.
-Reproducing the ordering and naming checks requires the namespace contents
-at the time of the run.
+For ClusterProfile, `environment.observedProfiles` includes the entire inventory
+for the member ID uniqueness check. The validator uses each profile's
+`clusterManager` (from `spec.clusterManager.name`) to count the profiles
+matching the selected manager. An empty filter includes all profiles.
+A legacy manager name that cannot be a Kubernetes label value can still
+select profiles, but cannot support a claim of matching manager labels.
+
+For PlacementDecision, each entry in `environment.observedDecisions` records
+the slice's identity, `schedulerName` and the decision-key, decision-revision,
+decision-index and placement-key labels when present. The suite records
+`schedulerName: ""` for an unnamed slice and `labels: {}` when none of these
+labels are present. Missing or null fields cannot establish that a slice
+was unnamed or unlabeled. With a scheduler filter,
+every keyed revision must contain a matching slice. An unkeyed slice must
+match individually.
+
+`environment.relatedDecisions` records the same metadata for
+[unselected slices](../README.md#placementdecision-producer) that share a
+selected key across revisions or a selected name base within a revision. It
+also includes slices with a positive index and no decision key or scheduler
+name. Their references are outside the selection. The validator repeats
+scheduler selection and recomputes the key, ordering, naming, placement-key
+and scheduler-name checks from both lists. Validating a report cannot confirm
+that the publisher included every object from the live cluster.
 
 ### Reports rules
 
@@ -171,9 +189,11 @@ at the time of the run.
 | Implementation and suite versions, full source commits, and clean source state | Identifies fixed test inputs |
 | Organization, project, operating mode, URL, contacts, and reproduction reference | Identifies the implementation and how to reproduce the run |
 | Specification and API revisions match the catalog | Prevents comparing different contracts as equivalent |
-| Every catalog check appears once with unchanged requirement metadata | Prevents checks from being omitted or redefined |
+| Every catalog check appears once with unchanged requirement metadata and none excluded by a test filter | Prevents checks from being omitted or redefined |
 | Outcomes, counts, and aggregate results agree | Prevents unsuccessful checks from being presented as successful |
-| Observed Kubernetes version, and the ClusterProfile or PlacementDecision object references the run observed | Identifies the observed environment and snapshot |
+| Kubernetes version and object references for the selected profile only, with distinct names and UIDs | Identifies the observed environment and snapshot |
+| At least one ClusterProfile matches the manager filter and a positive `expectedClusters` equals the matching count | Counts only the selected inventory members |
+| The ordering check needs at least two slices to pass. The naming check needs an indexed name. If both pass, names include indexes 0 and 1 with the same base. | The observed names must support the reported slice checks |
 | Result is `success` or `partial` | Excludes failed and undetermined runs |
 
 Only `success` denotes conformance for Required checks and all claimed features.

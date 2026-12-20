@@ -36,9 +36,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/net/idna"
-	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 )
 
@@ -184,25 +186,112 @@ func validateSubmission(r ConformanceReport, p profile) error {
 	if err := validateMetadata(r.Implementation, r.Suite.Source); err != nil {
 		return err
 	}
-	if r.Environment.KubernetesVersion == "" {
+	if strings.TrimSpace(r.Environment.KubernetesVersion) == "" {
 		return errors.New("observed Kubernetes version is required for submission")
 	}
 	if r.Result != Success && r.Result != Partial {
 		return fmt.Errorf("%s reports cannot be accepted as conformance submissions", r.Result)
+	}
+	for _, test := range r.Profiles[0].Tests {
+		if strings.TrimSpace(test.Message) == excludedByFilter {
+			return fmt.Errorf("submission cannot exclude check %s by test filter", test.ID)
+		}
 	}
 	kind, namespace, observed := p.observed(r.Environment)
 	if len(observed) == 0 {
 		return fmt.Errorf("submission must identify observed %ss", kind)
 	}
 	objects := map[types.NamespacedName]bool{}
+	uids := map[string]types.NamespacedName{}
 	for _, object := range observed {
 		key := types.NamespacedName{Namespace: object.Namespace, Name: object.Name}
-		if object.Namespace != namespace || object.Name == "" || object.UID == "" ||
-			object.ResourceVersion == "" ||
-			objects[key] {
+		if object.Namespace != namespace || len(validation.IsDNS1123Subdomain(object.Name)) != 0 ||
+			strings.TrimSpace(object.UID) == "" || strings.TrimSpace(object.ResourceVersion) == "" || objects[key] {
 			return fmt.Errorf("invalid observed %s %q", kind, key)
 		}
+		if first, ok := uids[object.UID]; ok {
+			return fmt.Errorf("observed %s UID %q is shared by %s and %s", kind, object.UID, first, key)
+		}
 		objects[key] = true
+		uids[object.UID] = key
+	}
+	if p.api == PlacementDecisionAPI {
+		return validateSliceEvidence(r.Profiles[0].Tests, r.Environment)
+	}
+	return validateManagedProfiles(r.Profiles[0].Tests, r.Environment)
+}
+
+// The uniqueness check uses the entire inventory. Only the selected manager's
+// profiles count toward the expected number of clusters.
+func validateManagedProfiles(tests []TestResult, env Environment) error {
+	managed := 0
+	var invalidLabelValue string
+	for _, p := range env.ObservedProfiles {
+		if p.ClusterManager == nil {
+			return fmt.Errorf("missing cluster manager for %s", p.Name)
+		}
+		if env.ClusterManager == "" || *p.ClusterManager == env.ClusterManager {
+			managed++
+			// v1alpha1 allowed manager names that cannot appear on a label.
+			if len(content.IsLabelValue(*p.ClusterManager)) != 0 {
+				invalidLabelValue = *p.ClusterManager
+			}
+		}
+	}
+	if managed == 0 {
+		return fmt.Errorf("no observed profile matches cluster manager %q", env.ClusterManager)
+	}
+	if env.ExpectedClusters > 0 && managed != env.ExpectedClusters {
+		return fmt.Errorf("expectedClusters %d is inconsistent with %d managed profiles", env.ExpectedClusters, managed)
+	}
+	for _, test := range tests {
+		if test.ID == CheckManagerPresence && test.Outcome == Passed && invalidLabelValue != "" {
+			return fmt.Errorf("cluster manager %q is not a valid label value", invalidLabelValue)
+		}
+		if test.ID == CheckRepresentation && test.Outcome != Passed {
+			return fmt.Errorf("%s is inconsistent with the observed profiles", test.ID)
+		}
+	}
+	return nil
+}
+
+// Replay the checks that depend only on the recorded slice metadata.
+func validateSliceEvidence(tests []TestResult, env Environment) error {
+	decisions := make([]cp.PlacementDecision, 0, len(env.ObservedDecisions)+len(env.RelatedDecisions))
+	for _, group := range [][]ObservedDecision{env.ObservedDecisions, env.RelatedDecisions} {
+		for _, record := range group {
+			if record.SchedulerName == nil || record.Labels == nil {
+				return fmt.Errorf("missing schedulerName or labels for %s", record.Name)
+			}
+			var d cp.PlacementDecision
+			d.Namespace, d.Name = record.Namespace, record.Name
+			d.SchedulerName = *record.SchedulerName
+			d.Labels = make(map[string]string, len(record.Labels))
+			for key, value := range record.Labels {
+				if value == nil || !slices.Contains(recordedDecisionLabels, key) || len(content.IsLabelValue(*value)) != 0 {
+					return fmt.Errorf("invalid recorded label %q on %s", key, record.Name)
+				}
+				d.Labels[key] = *value
+			}
+			decisions = append(decisions, d)
+		}
+	}
+	s := decisionSnapshot{schedulerName: env.SchedulerName}
+	s.selectDecisions(decisions)
+	// References already have distinct names. Selection preserves input order.
+	sameName := func(d cp.PlacementDecision, r ObservedDecision) bool { return d.Name == r.Name }
+	if len(s.decisions) == 0 || !slices.EqualFunc(s.decisions, env.ObservedDecisions, sameName) ||
+		!slices.EqualFunc(s.relatedDecisions(), env.RelatedDecisions, sameName) {
+		return errors.New("observed or related decisions do not match the scheduler selection")
+	}
+	for _, test := range tests {
+		switch test.ID {
+		case CheckDecisionKeyCorrelation, CheckDecisionIndexOrdering, CheckSliceNameMatchesIndex,
+			CheckSchedulerNamePresence, CheckPlacementKeyPresence:
+			if checkDecisions(test.Requirement, s).Outcome != test.Outcome {
+				return fmt.Errorf("%s is inconsistent with the observed decisions", test.ID)
+			}
+		}
 	}
 	return nil
 }

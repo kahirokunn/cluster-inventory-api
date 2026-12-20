@@ -79,7 +79,8 @@ check counts these exclusions. A positive index proves that the slice needs
 a key, so the report names it and changes an otherwise passing key check to
 `skipped`. In a shared namespace this can make the result `partial` even if
 another scheduler published the slice.
-Omit the filter to check every slice in the namespace.
+An empty filter selects every slice in the namespace. A scheduler filter
+containing only whitespace is invalid.
 
 During a reschedule, the suite looks for earlier indexes under the same key
 in all selected revisions. An unselected revision can explain an earlier
@@ -283,7 +284,7 @@ one revision still fail.
 | --- | --- |
 | `--kubeconfig`, `--context` | Connection to the inventory cluster; defaults to the current kubeconfig context when omitted |
 | `--namespace` | Inventory namespace, required when the ClusterProfile profile runs |
-| `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
+| `--cluster-manager` | Exact match on `spec.clusterManager.name`, including names such as `-legacy-manager` stored via `v1alpha1`. Empty selects all managers. Whitespace alone is invalid. |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
 | `--decision-namespace` | Namespace where the scheduler publishes PlacementDecisions, required when that profile runs |
 | `--scheduler-name` | Select revisions containing a matching slice, including all slices with that key and revision. Empty or omitted selects all schedulers. |
@@ -356,6 +357,8 @@ To use the defaults for `--report-dir`, `--run-mode`, `--mode`,
 explicit blank values for these flags and non-positive timeouts.
 For example, `--report-dir "$REPORT_DIR"` fails if the variable is empty
 so the suite cannot accidentally replace reports in the working directory.
+Omitting `--suite-version` records `development`. Submissions still require
+`--suite-revision` to identify the exact source commit.
 
 During development, `--test-filter` matches checks
 across the selected profiles. For example, when both APIs are selected,
@@ -600,7 +603,7 @@ This is a report schema, not a CRD to install; the tested API remains
 | Suite | Version or source snapshot, source commit, source state, and requirement catalog digest |
 | Specification | Fixed normative source revision and URL |
 | API | Group version and API types revision used by the suite, not an inferred installed CRD release |
-| Environment | Observed Kubernetes version, the profile's inputs (inventory, manager selection, and expected count, or decision namespace and scheduler), and object UID/resourceVersion |
+| Environment | Kubernetes version, namespace, filters, expected count, object identities and versions. [Recorded metadata](reports/README.md#validate-the-report) includes each profile's manager and the scheduler names and labels of selected and related decision slices. |
 | Profiles | Claimed features, every catalog check, counts, and computed results |
 
 Development reports can omit source metadata and contain filtered results. They

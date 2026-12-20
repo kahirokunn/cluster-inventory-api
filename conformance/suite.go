@@ -621,7 +621,11 @@ func observeClusterProfiles(
 		return o.ClusterManager != "" && p.Spec.ClusterManager.Name != o.ClusterManager
 	})
 	for _, p := range s.profiles {
-		r.Environment.ObservedProfiles = append(r.Environment.ObservedProfiles, referenceTo(p.ObjectMeta))
+		manager := p.Spec.ClusterManager.Name
+		r.Environment.ObservedProfiles = append(r.Environment.ObservedProfiles, ObservedProfile{
+			ObjectReference: referenceTo(p.ObjectMeta),
+			ClusterManager:  &manager,
+		})
 	}
 	return func(req Requirement) TestResult { return check(req, s) }, observationContextError(ctx, s.profileError)
 }

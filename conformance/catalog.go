@@ -20,7 +20,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -82,7 +84,7 @@ var catalog = []Requirement{
 	},
 	{
 		ID:          CheckRepresentation,
-		Description: "Registered clusters are represented in the selected inventory",
+		Description: "At least one ClusterProfile matches the manager selection and the count matches any expected total",
 		Level:       LevelMust,
 		Scope:       ScopeManager,
 		Ref:         specRef("whats-the-relationship-between-the-clusterprofile-api-and-cluster-inventory"),
@@ -153,7 +155,8 @@ var catalog = []Requirement{
 
 var catalogDigest = digestOf(catalog)
 
-// digestOf fingerprints a catalog so a report can only be validated by the suite that wrote it.
+// digestOf identifies the requirements in a report. The suite revision
+// identifies the implementation that evaluated them.
 func digestOf(c []Requirement) func() string {
 	return sync.OnceValue(func() string {
 		data, _ := json.Marshal(c)
@@ -176,12 +179,27 @@ var clusterProfileProducer = profile{
 			InventoryNamespace: o.Namespace,
 			ClusterManager:     o.ClusterManager,
 			ExpectedClusters:   o.ExpectedClusters,
-			ObservedProfiles:   []ObjectReference{},
+			ObservedProfiles:   []ObservedProfile{},
 		}
 	},
-	validateEnvironment: func(e Environment) error { return validateInventory(e.InventoryNamespace, e.ExpectedClusters) },
+	validateEnvironment: func(e Environment) error {
+		if e.DecisionNamespace != "" || e.SchedulerName != "" ||
+			len(e.ObservedDecisions) != 0 || len(e.RelatedDecisions) != 0 {
+			return errors.New("ClusterProfile report contains PlacementDecision environment data")
+		}
+		// The filter matches the spec field. Objects created through
+		// v1alpha1 can have manager names that are invalid label values.
+		if e.ClusterManager != "" && strings.TrimSpace(e.ClusterManager) == "" {
+			return errors.New("cluster-manager cannot contain only whitespace")
+		}
+		return validateInventory(e.InventoryNamespace, e.ExpectedClusters)
+	},
 	observed: func(e Environment) (string, string, []ObjectReference) {
-		return "profile", e.InventoryNamespace, e.ObservedProfiles
+		refs := make([]ObjectReference, len(e.ObservedProfiles))
+		for i, p := range e.ObservedProfiles {
+			refs[i] = p.ObjectReference
+		}
+		return "profile", e.InventoryNamespace, refs
 	},
 	namespaceColumn: "Inventory",
 	observe:         observeClusterProfiles,

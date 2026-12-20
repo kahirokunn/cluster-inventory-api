@@ -1007,6 +1007,8 @@ func TestUnitRunAllValidatesEveryMatchingProfileBeforeObservation(t *testing.T) 
 		{"negative count", func(o *Options) { o.ExpectedClusters = -1 }},
 		{"invalid inventory name", func(o *Options) { o.Namespace = "bad/name" }},
 		{"invalid decision namespace", func(o *Options) { o.DecisionNamespace = "Not a namespace" }},
+		{"blank scheduler", func(o *Options) { o.SchedulerName = "  " }},
+		{"blank manager", func(o *Options) { o.ClusterManager = "  " }},
 		{"blank inventory", func(o *Options) { o.Namespace = "  " }},
 		{"single profile without namespace", func(o *Options) {
 			o.APIs, o.DecisionNamespace = []string{PlacementDecisionAPI}, "  "

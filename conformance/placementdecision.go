@@ -77,7 +77,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckReferenceUniqueness,
-		Description: "A decision lists each ClusterProfile at most once",
+		Description: "Each decision revision lists each ClusterProfile at most once across all its slices",
 		Level:       LevelMust,
 		Scope:       ScopeDecision,
 		Ref:         placementDecisionRef("summary"),
@@ -107,7 +107,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckSchedulerNamePresence,
-		Description: "schedulerName is reported",
+		Description: "Every selected slice, including siblings in a matching revision, reports a non-blank schedulerName",
 		Level:       LevelInformative,
 		Feature:     SchedulerName,
 		Scope:       ScopeDecision,
@@ -115,7 +115,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckDecisionReasonPresence,
-		Description: "Every decision entry reports a reason",
+		Description: "Every selected decision entry reports a non-blank reason",
 		Level:       LevelInformative,
 		Feature:     DecisionReason,
 		Scope:       ScopeDecision,
@@ -151,17 +151,29 @@ var placementDecisionProducer = profile{
 		return Environment{
 			DecisionNamespace: o.DecisionNamespace,
 			SchedulerName:     o.SchedulerName,
-			ObservedDecisions: []ObjectReference{},
+			ObservedDecisions: []ObservedDecision{},
 		}
 	},
 	validateEnvironment: func(e Environment) error {
+		if e.InventoryNamespace != "" || e.ClusterManager != "" || e.ExpectedClusters != 0 || len(e.ObservedProfiles) != 0 {
+			return errors.New("PlacementDecision report contains ClusterProfile environment data")
+		}
+		if e.SchedulerName != "" && strings.TrimSpace(e.SchedulerName) == "" {
+			return errors.New("scheduler-name cannot contain only whitespace")
+		}
 		if strings.TrimSpace(e.DecisionNamespace) == "" {
 			return errMissingDecisionNamespace
 		}
 		return validateNamespaceName(e.DecisionNamespace)
 	},
 	observed: func(e Environment) (string, string, []ObjectReference) {
-		return "decision", e.DecisionNamespace, e.ObservedDecisions
+		refs := make([]ObjectReference, 0, len(e.ObservedDecisions)+len(e.RelatedDecisions))
+		for _, group := range [][]ObservedDecision{e.ObservedDecisions, e.RelatedDecisions} {
+			for _, d := range group {
+				refs = append(refs, d.ObjectReference)
+			}
+		}
+		return "decision", e.DecisionNamespace, refs
 	},
 	namespaceColumn: "Decision namespace",
 	observe:         observePlacementDecisions,
@@ -241,20 +253,81 @@ func observePlacementDecisions(
 		list, s.listError = listPlacementDecisions(ctx, o)
 		if s.listError == nil {
 			slices.SortFunc(list.Items, func(a, b cp.PlacementDecision) int { return strings.Compare(a.Name, b.Name) })
-			s.namespaceDecisions = list.Items
-			s.decisions, s.unattributed = selectSchedulerSlices(list.Items, o.SchedulerName)
-			s.indexesByKey = s.observedIndexesByKey()
-			s.groups = groupDecisions(s.decisions)
+			s.selectDecisions(list.Items)
 		}
 	}
 	interruption := observationContextError(ctx, s.listError)
 	if s.listError == nil && checks[CheckReferenceResolution] {
 		interruption = s.listReferencedProfiles(ctx, o)
 	}
-	for _, d := range s.decisions {
-		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
-	}
+	r.Environment.ObservedDecisions = recordDecisions(s.decisions)
+	r.Environment.RelatedDecisions = recordDecisions(s.relatedDecisions())
 	return func(req Requirement) TestResult { return checkDecisions(req, s) }, interruption
+}
+
+var recordedDecisionLabels = []string{
+	cp.DecisionKeyLabel, decisionRevisionLabel, cp.DecisionIndexLabel, cp.PlacementKeyLabel,
+}
+
+func recordDecisions(decisions []cp.PlacementDecision) []ObservedDecision {
+	records := make([]ObservedDecision, 0, len(decisions))
+	for _, d := range decisions {
+		scheduler := d.SchedulerName
+		observed := ObservedDecision{
+			ObjectReference: referenceTo(d.ObjectMeta),
+			SchedulerName:   &scheduler,
+			Labels:          DecisionLabels{},
+		}
+		for _, key := range recordedDecisionLabels {
+			if value, ok := d.Labels[key]; ok {
+				observed.Labels[key] = &value
+			}
+		}
+		records = append(records, observed)
+	}
+	return records
+}
+
+// Retain the metadata that can affect checks across the scheduler filter.
+// Include all revisions of a selected key: a named sibling can attribute an
+// otherwise unnamed index to a different scheduler.
+func (s decisionSnapshot) relatedDecisions() []cp.PlacementDecision {
+	if len(s.decisions) == len(s.namespaceDecisions) {
+		return nil
+	}
+	selected, keys := map[string]bool{}, map[string]bool{}
+	bases := map[sliceGroupID]bool{}
+	for _, d := range s.decisions {
+		selected[d.Name] = true
+		if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
+			keys[key] = true
+		}
+		if base, index := splitSliceName(d.Name); index != "" {
+			bases[sliceGroupID{base, d.Labels[decisionRevisionLabel]}] = true
+		}
+	}
+	var related []cp.PlacementDecision
+	for _, d := range s.namespaceDecisions {
+		if selected[d.Name] {
+			continue
+		}
+		key := d.Labels[cp.DecisionKeyLabel]
+		base, suffix := splitSliceName(d.Name)
+		sameBase := suffix != "" && bases[sliceGroupID{base, d.Labels[decisionRevisionLabel]}]
+		index := decimalIndex(d.Labels[cp.DecisionIndexLabel])
+		unkeyed := key == "" && strings.TrimSpace(d.SchedulerName) == "" && index != "" && index != "0"
+		if keys[key] || sameBase || unkeyed {
+			related = append(related, d)
+		}
+	}
+	return related
+}
+
+func (s *decisionSnapshot) selectDecisions(decisions []cp.PlacementDecision) {
+	s.namespaceDecisions = decisions
+	s.decisions, s.unattributed = selectSchedulerSlices(decisions, s.schedulerName)
+	s.indexesByKey = s.observedIndexesByKey()
+	s.groups = groupDecisions(s.decisions)
 }
 
 // A group is identified by a decision key or name base within a namespace and revision.
@@ -273,7 +346,7 @@ func selectSchedulerSlices(
 	matches := map[sliceGroupID]bool{}
 	for _, d := range decisions {
 		key := d.Labels[cp.DecisionKeyLabel]
-		if key != "" && (d.SchedulerName == scheduler || strings.TrimSpace(d.SchedulerName) != "") {
+		if key != "" && strings.TrimSpace(d.SchedulerName) != "" {
 			id := sliceGroupID{key, d.Labels[decisionRevisionLabel]}
 			matches[id] = matches[id] || d.SchedulerName == scheduler
 		}
