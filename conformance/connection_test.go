@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +38,106 @@ import (
 	restfake "k8s.io/client-go/rest/fake"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+func TestUnitCustomTransportKeepsCompletedListOnCancellation(t *testing.T) {
+	server := httptest.NewTLSServer(observationHandler(t, func(http.ResponseWriter, *http.Request) bool { return false }))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		resp, err := server.Client().Transport.RoundTrip(req)
+		if err != nil || !strings.HasSuffix(req.URL.Path, "/clusterprofiles") {
+			return resp, err
+		}
+		data, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		cancel()
+		return resp, nil
+	})
+	o := Options{
+		Config:    &rest.Config{Host: server.URL, Transport: client.Transport},
+		Namespace: testInventory, ExpectedClusters: 2,
+	}
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o.Config.BearerTokenFile = token
+	r, err := Run(ctx, o)
+	if r.Result != Failure || len(r.Environment.ObservedProfiles) != 1 ||
+		findResult(t, r, CheckRepresentation).Outcome != Failed {
+		t.Fatalf("lost completed inventory mismatch: result=%s err=%v", r.Result, err)
+	}
+}
+
+func TestUnitFileTokenKeepsCompletedUnauthorizedResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(
+				`{"kind":"Status","apiVersion":"v1","status":"Failure","code":401,"message":"expired file token"}`)),
+		}, nil
+	})
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: client.Transport, BearerTokenFile: token}
+	r, err := Run(ctx, o)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(strings.Join(r.Errors, " "), "expired file token") {
+		t.Fatalf("lost authentication failure or cancellation: %v, %v", err, r.Errors)
+	}
+}
+
+func TestUnitUnauthorizedResponseSurvivesBlockedRefresh(t *testing.T) {
+	// Simulate the credential wrapper waiting for new credentials after
+	// its transport has returned an HTTP 401 to it.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	body, writer := io.Pipe()
+	defer func() { _ = body.Close() }()
+	go func() {
+		// Deliver the body after the headers. Cancel only once the client
+		// has consumed it, while the refresh is still waiting.
+		_, _ = io.WriteString(writer,
+			`{"kind":"Status","apiVersion":"v1","status":"Failure","code":401,"message":"expired credential"}`)
+		cancel()
+		_ = writer.Close()
+	}()
+	server := restfake.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       body,
+		}, nil
+	})
+	inner := authenticatedTransport{RoundTripper: server.Transport, refreshOnUnauthorized: true}
+	refresh := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		resp, err := inner.RoundTrip(req)
+		<-release
+		return resp, err
+	})
+	o, _, _ := sampleOptions()
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: observationTransport{refresh.Transport}}
+	result := waitObservation(t, startObservation(ctx, o))
+	if !errors.Is(result.err, context.Canceled) ||
+		!strings.Contains(strings.Join(result.report.Errors, " "), "expired credential") {
+		t.Fatalf("lost rejection during refresh: %v, %v", result.err, result.report.Errors)
+	}
+}
 
 func TestUnitKubeconfigReadRespectsObservationDeadline(t *testing.T) {
 	// Hold the writer open to simulate an unresponsive credential source.
@@ -113,6 +215,54 @@ func TestUnitCancellationStopsWaitingForClientSetup(t *testing.T) {
 	if !errors.Is(result.err, context.Canceled) || !errors.Is(result.err, cause) ||
 		WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, result.report) == nil {
 		t.Fatalf("incomplete setup produced writable output or lost cancellation: %v", result.err)
+	}
+}
+
+func TestUnitCancellationStopsWaitingForAuthentication(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	body, writer := io.Pipe()
+	defer func() {
+		_ = body.Close()
+		_ = writer.Close()
+	}()
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		close(entered)
+		<-release
+		req.Header.Set("Authorization", "Bearer late")
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	o, _, _ := sampleOptions()
+	// Model a blocked authentication wrapper independently of the HTTP exchange.
+	o.Config = &rest.Config{Host: "https://hub.example", Transport: observationTransport{client.Transport}}
+	o.Kubernetes, o.ClusterInventory = nil, nil
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := startObservation(ctx, o)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("authentication did not start")
+	}
+	cancel()
+	result := waitObservation(t, done)
+	if !errors.Is(result.err, context.Canceled) || result.report.Result != Undetermined {
+		t.Fatalf("lost cancellation: %v, %s", result.err, result.report.Result)
+	}
+	unblock()
+	closed := make(chan error, 1)
+	go func() {
+		_, err := writer.Write([]byte("late response"))
+		closed <- err
+	}()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("unexpected late response write: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("late response body was not closed")
 	}
 }
 

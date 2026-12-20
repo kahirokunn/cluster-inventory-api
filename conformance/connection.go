@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -437,6 +438,13 @@ func connect(ctx context.Context, o Options) (Options, error) {
 	useExec := clientConfig.ExecProvider != nil && clientConfig.Username == "" &&
 		clientConfig.BearerToken == "" && clientConfig.BearerTokenFile == "" &&
 		clientConfig.CertFile == "" && len(clientConfig.CertData) == 0
+	needsCredentials := useExec || clientConfig.AuthProvider != nil || clientConfig.BearerTokenFile != ""
+	if needsCredentials {
+		// client-go adds its credential wrappers outside this transport.
+		clientConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return authenticatedTransport{RoundTripper: rt, refreshOnUnauthorized: useExec}
+		})
+	}
 	client, err := awaitClientCall(ctx, func() (*http.Client, error) {
 		if err := prepareClientCredentials(&clientConfig); err != nil {
 			return nil, err
@@ -466,6 +474,9 @@ func connect(ctx context.Context, o Options) (Options, error) {
 		}
 		return o, fmt.Errorf("initialize HTTP client: %w", err)
 	}
+	if needsCredentials {
+		client.Transport = observationTransport{client.Transport}
+	}
 	if o.Kubernetes == nil {
 		o.Kubernetes, err = kubernetes.NewForConfigAndClient(&clientConfig, client)
 		if err != nil {
@@ -479,6 +490,114 @@ func connect(ctx context.Context, o Options) (Options, error) {
 		}
 	}
 	return o, nil
+}
+
+type credentialWaitKey struct{}
+
+// Once authentication completes, let the HTTP transport handle cancellation.
+// A caller can cancel after reading a response but before returning it.
+// Only exec authentication waits for a credential refresh after a 401.
+type authenticatedTransport struct {
+	http.RoundTripper
+	refreshOnUnauthorized bool
+}
+
+func (t authenticatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	waiting, ok := ctx.Value(credentialWaitKey{}).(chan *http.Response)
+	if !ok {
+		return t.RoundTripper.RoundTrip(req)
+	}
+	select {
+	case waiting <- nil:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if t.refreshOnUnauthorized && err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized {
+		// The exec wrapper needs the status to trigger its refresh. Hand the
+		// actual response to the caller, which owns the body even if the
+		// refresh outlives the request.
+		status := *resp
+		status.Header = resp.Header.Clone()
+		status.Body = http.NoBody
+		waiting <- resp
+		return &status, nil
+	}
+	return resp, err
+}
+
+// Read the 401 body while the exec plugin refreshes credentials. Waiting
+// before reading can discard a body delivered separately from the headers.
+type unauthorizedBody struct {
+	io.ReadCloser
+	ctx       context.Context
+	refreshed <-chan struct{}
+}
+
+func (b unauthorizedBody) Close() error {
+	err := b.ReadCloser.Close()
+	// Let client-go finish refreshing credentials before the next request.
+	select {
+	case <-b.refreshed:
+	case <-b.ctx.Done():
+	}
+	return err
+}
+
+// A credential plugin can block before the request reaches the network.
+// Stop waiting at the request deadline even if the plugin ignores cancellation.
+type observationTransport struct{ http.RoundTripper }
+
+func (t observationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Observations only issue bodyless GETs. Give authentication its own
+	// copy of the headers because it may add credentials after we return.
+	waiting := make(chan *http.Response)
+	request := req.Clone(context.WithValue(ctx, credentialWaitKey{}, waiting))
+	type result struct {
+		response *http.Response
+		err      error
+	}
+	done := make(chan result)
+	abandoned := make(chan struct{})
+	defer close(abandoned)
+	refreshed := make(chan struct{})
+	go runClientCall(func() (*http.Response, error) {
+		return t.RoundTripper.RoundTrip(request)
+	}, func(resp *http.Response, err error) {
+		defer close(refreshed)
+		select {
+		case done <- result{resp, err}:
+		case <-abandoned:
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+	})
+	canceled := ctx.Done()
+	for {
+		select {
+		case r := <-done:
+			return r.response, r.err
+		case <-canceled:
+			return nil, ctx.Err()
+		case rejected := <-waiting:
+			if rejected == nil {
+				// Credentials are ready. Let the transport finish its request.
+				canceled = nil
+				continue
+			}
+			if rejected.Body == nil {
+				rejected.Body = http.NoBody
+			}
+			rejected.Body = unauthorizedBody{rejected.Body, ctx, refreshed}
+			return rejected, nil
+		}
+	}
 }
 
 // Injected clientsets may initialize clients lazily, without a context.

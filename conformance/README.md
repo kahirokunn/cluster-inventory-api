@@ -476,6 +476,17 @@ the CLI preserves existing reports. After that call starts, the CLI writes
 a report for each selected profile. A profile that could not start before the
 deadline gets an `unknown` report, replacing any previous run at that path.
 
+The deadline includes loading kubeconfig, initializing the HTTP client and
+waiting for credentials. If client initialization cannot finish, the suite
+leaves earlier reports untouched. For exec authentication, setup checks
+that the command is available. A plugin that runs but fails to return
+credentials causes an observation error. A blocked file read or credential plugin
+may continue in the background. A plugin that keeps the test's stderr
+open can delay the exit of `go test` even after the report has been written.
+Configure a plugin timeout to bound its lifetime.
+Injected clients, custom HTTP transports and custom authentication
+providers must honor request cancellation, including during credential refresh.
+
 If `Run` receives invalid selectors, multiple profiles or invalid shared
 options, cannot initialize the clients, is canceled before observation,
 or matches no checks, it returns
