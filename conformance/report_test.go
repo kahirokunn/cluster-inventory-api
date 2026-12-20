@@ -712,11 +712,78 @@ func TestUnitWriteReportsReplacesLinkWithoutFollowingIt(t *testing.T) {
 	}
 }
 
+func TestUnitMatrixSeparatesProfilesSharingAnAPIVersion(t *testing.T) {
+	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.ReportPerAPI = true
+	reports, err := RunAll(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, r := range reports {
+		if err := WriteReports(dir, []string{ReportFormatYAML}, true, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := GenerateMatrix(dir, &out); err != nil {
+		t.Fatal(err)
+	}
+	tables := strings.Split(out.String(), "\n## ")
+	if len(tables) != 3 {
+		t.Fatalf("expected separate profile tables:\n%s", out.String())
+	}
+	for i, tc := range []struct{ profile, column, namespace, filter, file string }{
+		{ProducerProfile, "Inventory", testInventory, testManager, "report-clusterprofile.yaml"},
+		{PlacementDecisionProducerProfile, "Decision namespace", testDecisions, testScheduler,
+			"report-placementdecision.yaml"},
+	} {
+		heading, table, _ := strings.Cut(tables[i+1], "\n")
+		if !strings.Contains(heading, tc.profile) || !strings.Contains(table, "| "+tc.column+" |") ||
+			!strings.Contains(table, "| "+tc.namespace+" | `\""+tc.filter+"\"` |") || !strings.Contains(table, tc.file) ||
+			strings.Count(table, "[YAML]") != 1 {
+			t.Errorf("wrong heading or results for %s:\n%s", tc.profile, tables[i+1])
+		}
+	}
+}
+
+func TestUnitMatrixPreservesLiteralFilters(t *testing.T) {
+	dir := t.TempDir()
+	for name, want := range map[string]string{
+		"east coast":  "`\"east coast\"`",
+		"east  coast": "`\"east\\x20\\x20coast\"`",
+		"east":        "`\"east\"`",
+		" east ":      "`\"\\x20east\\x20\"`",
+		"*east*":      "`\"*east*\"`",
+		"a`|b":        "`\"a\\x60\\x7cb\"`",
+		"":            "",
+	} {
+		o, _, _ := decisionOptions(t, sampleDecision("d", name))
+		o.SchedulerName = name
+		r, err := Run(t.Context(), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteReports(dir, []string{ReportFormatYAML}, false, r); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := GenerateMatrix(dir, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "| "+testDecisions+" | "+want+" |") {
+			t.Errorf("ambiguous filter %q: %s", name, out.String())
+		}
+	}
+}
+
 func TestUnitMatrixComparabilityAndPartial(t *testing.T) {
 	root := t.TempDir()
 	first := completeReport(t)
 	second := completeReport(t)
 	second.Implementation.Project = testOther
+	second.Implementation.Mode = "prod-__eu__-fleet"
 	second.Suite.Revision = strings.Repeat("c", 40)
 	second.Profiles[0].Tests[0].Outcome = Skipped
 	second.Profiles[0].Tests[0].Message = "not executed"
@@ -731,9 +798,9 @@ func TestUnitMatrixComparabilityAndPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := out.String()
-	if strings.Count(s, "## multicluster.x-k8s.io/v1alpha2") != 2 || !strings.Contains(s, "| partial |") ||
+	if strings.Count(s, "\n\n## multicluster.x-k8s.io/v1alpha2") != 2 || !strings.Contains(s, "| partial |") ||
 		!strings.Contains(s, "| success |") ||
-		!strings.Contains(s, "| Result | Inventory |") ||
+		!strings.Contains(s, "| Result | Inventory |") || !strings.Contains(s, "`\"prod-__eu__-fleet\"`") ||
 		!strings.Contains(s, "first/report.yaml") {
 		t.Fatalf("unexpected matrix:\n%s", s)
 	}
@@ -799,7 +866,7 @@ func TestUnitHTMLReportIdentifiesPlacementDecisionOnSetupFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(html), "Scheduler:") || strings.Contains(string(html), "Manager:") ||
+	if !strings.Contains(string(html), "Scheduler filter:") || strings.Contains(string(html), "Manager filter:") ||
 		strings.Contains(string(html), "registration lifecycle") {
 		t.Error("setup failure report uses ClusterProfile metadata")
 	}
