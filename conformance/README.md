@@ -281,7 +281,7 @@ one revision still fail.
 
 | Option | Meaning |
 | --- | --- |
-| `--kubeconfig`, `--context` | Connection to the inventory cluster; standard Kubernetes loading rules apply when omitted |
+| `--kubeconfig`, `--context` | Connection to the inventory cluster; defaults to the current kubeconfig context when omitted |
 | `--namespace` | Inventory namespace, required when the ClusterProfile profile runs |
 | `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
@@ -309,9 +309,53 @@ An empty `--apis`, `--profiles` or `--report-format` list fails the run, as do u
 APIs, profiles, or features. A claimed feature must belong to a selected profile.
 An empty `--supported-features` list claims no optional capabilities.
 
-Omit `--kubeconfig` and `--context` to use the standard Kubernetes loading rules.
-The CLI rejects explicit blank values for these flags, `--report-dir`,
-`--run-mode`, `--mode` and `--suite-version`, and non-positive timeouts.
+For a specific cluster, pass `--kubeconfig` or `--context`. Omitting both
+keeps the existing client-go defaults. If no configuration supplies a
+server, this can select `KUBERNETES_MASTER` or `http://localhost:8080`.
+The standard runner does not automatically select a Pod's service
+account. To use that account, pass the result of `rest.InClusterConfig()`
+through `Options.Config`.
+
+If you supply either connection flag, the selected context must identify
+a cluster with a server address. A server URL can include a path prefix
+such as `/clusters/west`. Supply a hostname or IP address. Resolve
+environment variables such as `$KUBERNETES_SERVICE_HOST` before passing
+the URL. Client-go escapes literal characters such as spaces and `*`
+as `%20` and `%2A`. The suite rejects queries, fragments, repeated slashes,
+`..` segments and paths where client-go would discard an explicit escape
+such as `/clusters/east%2Fwest`. With or without those flags, any cluster or user
+named by the selected context must exist in the configuration.
+For `proxy-url`, use an HTTP, HTTPS or SOCKS5 address such as
+`http://proxy.example:8080`. A trailing slash is optional. The suite
+rejects other paths, queries and fragments because the transport ignores them.
+
+Use an explicit `https://` URL for a kubeconfig with credentials or TLS
+settings such as a CA or `tls-server-name`, including when the server comes
+from `KUBERNETES_MASTER`. A bare host and port can select HTTP before
+client-go reads those settings. An empty CA file is an error. To use
+the system roots, omit the CA settings. Supply a client certificate and
+key together, and a username with any password.
+Use a regular file containing a single non-empty token, even if you also
+provide an inline token. An inline kubeconfig token must contain no
+whitespace. A token file may end with a newline. Client-go copies the file
+into `rest.Config.BearerToken` when loading it. With `BearerTokenFile` set,
+the suite trims a verbatim copy of the current file. It also accepts one
+final LF or CRLF on a cached token because the file can rotate between
+loading the configuration and running the suite.
+The suite rejects pipes because client-go reads the file again on refresh.
+A direct `rest.Config` with credentials or TLS settings also requires HTTPS. A bare
+`host:port` without TLS settings can default to HTTP. Use a server URL
+such as `https://hub.example:6443` when supplying a token.
+The suite does not fall back to a default server or in-cluster credentials for an
+incomplete selection. Downstream users can supply
+[their own defaults](#integrating-the-suite).
+Omit `--context` to use the current context. The CLI rejects explicitly
+blank values for both `--context` and `--kubeconfig`.
+To use the defaults for `--report-dir`, `--run-mode`, `--mode`,
+`--suite-version` or `--timeout`, omit those flags as well. The suite rejects
+explicit blank values for these flags and non-positive timeouts.
+For example, `--report-dir "$REPORT_DIR"` fails if the variable is empty
+so the suite cannot accidentally replace reports in the working directory.
 
 During development, `--test-filter` matches checks
 across the selected profiles. For example, when both APIs are selected,
@@ -388,11 +432,31 @@ conformance.RunConformance(t, conformance.Options{
 
 Use named fields in `Options` literals. A zero timeout and an empty report
 directory select the defaults. Check for missing or explicitly blank values
-in your own parser before invoking the suite.
+in your own parser before invoking the suite. Choose one connection source.
 
-`Run(ctx, options)` returns a typed report and an error without invoking Go test failure handlers;
-`RunAll(ctx, options)` does the same for several selected profiles and returns one
-report per matching profile. In Go, nil and empty `Options.APIs` and
+- Set `Options.Kubeconfig`, `Options.Context`, or both to let the suite
+  load the selected kubeconfig and context.
+- To reuse a REST configuration from setup, set `Options.Config` with a
+  server host and leave `Kubeconfig` and `Context` unset. The suite cannot verify
+  which context was used to build an existing REST configuration.
+  Check the server and credentials in setup before passing that configuration.
+- If you supply both clients, omit `Config`, `Kubeconfig` and `Context`.
+  If you supply one client, specify `Config`, `Kubeconfig` or `Context`
+  for the other. Use the same cluster for both clients. For generated
+  clientsets, the suite checks the effective REST server's HTTP(S) scheme,
+  hostname and any port. It cannot recover the original configuration or
+  verify that the two clients reach the same cluster.
+
+The suite rejects connection settings it would otherwise ignore before
+making requests or writing reports.
+
+`Run(ctx, options)` returns a typed report and an error without invoking
+Go test failure handlers.
+`RunAll(ctx, options)` returns one report per matching profile once
+observation starts. It returns a nil slice and an error if validation
+or client initialization fails, or if the run is canceled before observation.
+Check the slice length before indexing it.
+In Go, nil and empty `Options.APIs` and
 `Options.Profiles` slices both mean that selector is unset.
 
 If observation stops early, use `errors.Is(err, context.Canceled)` or
@@ -403,7 +467,8 @@ error identifies the affected profiles. The shared deadline includes
 checks to proceed. Exhausting the run deadline stops further requests.
 
 If `Run` receives invalid selectors, multiple profiles or invalid shared
-options, cannot initialize the clients or matches no checks, it returns
+options, cannot initialize the clients, is canceled before observation,
+or matches no checks, it returns
 check diagnostics without a profile name or API.
 `WriteReports` rejects these diagnostics.
 For profile-specific setup errors, such as a missing decision namespace,
@@ -535,6 +600,8 @@ When changing a check, cover conforming and non-conforming observations, missing
 prerequisites, and access errors in [suite_test.go](suite_test.go) for ClusterProfile
 or [placementdecision_test.go](placementdecision_test.go) for PlacementDecision. Changes to
 report acceptance or matrix generation belong in [report_test.go](report_test.go).
+For changes to [flag handling](cli/cli.go) or [client setup](connection.go),
+use [cli_test.go](cli_test.go) or [connection_test.go](connection_test.go).
 Keep the observer read-only and preserve the distinction between a failed check
 and an environment that prevents verification.
 

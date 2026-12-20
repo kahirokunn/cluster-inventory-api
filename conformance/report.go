@@ -25,14 +25,18 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"golang.org/x/net/idna"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/types"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
@@ -40,9 +44,51 @@ import (
 
 var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func validURL(s string) bool {
+func parseHTTPURL(s string) (*url.URL, bool) {
 	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+	return u, err == nil && (u.Scheme == "http" || u.Scheme == "https") && validURLHost(u)
+}
+
+// Allow underscores in local names, as the Go resolver does.
+var hostLabelPattern = regexp.MustCompile(`^[a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?$`)
+
+// url.Parse accepts a second port as part of the hostname, and numeric
+// ports outside the TCP destination range. Colons require a bracketed IPv6 literal.
+func validURLHost(u *url.URL) bool {
+	// net/url permits quotes and angle brackets that net/http rejects in Host.
+	if !utf8.ValidString(u.Host) || strings.ContainsAny(u.Host, "\"<>") || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6()
+	}
+	// Check internationalized names in the form used for DNS lookups.
+	// net/url also accepts placeholders such as $KUBERNETES_SERVICE_HOST.
+	if strings.IndexFunc(host, func(r rune) bool { return r > 127 }) >= 0 {
+		var err error
+		host, err = idna.Lookup.ToASCII(host)
+		if err != nil {
+			return false
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !hostLabelPattern.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 func validateMetadata(implementation Implementation, suite Source) error {
@@ -69,10 +115,10 @@ func validateMetadata(implementation Implementation, suite Source) error {
 			errs = append(errs, fmt.Errorf("%s source must be clean for submission", source.name))
 		}
 	}
-	if !validURL(implementation.URL) {
+	if _, ok := parseHTTPURL(implementation.URL); !ok {
 		errs = append(errs, errors.New("implementation.url must be an absolute HTTP(S) URL"))
 	}
-	if !validURL(implementation.Reproduction) {
+	if _, ok := parseHTTPURL(implementation.Reproduction); !ok {
 		errs = append(
 			errs,
 			errors.New(

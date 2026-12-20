@@ -57,6 +57,7 @@ const (
 	testOther       = "other"
 	testVersion     = "v1.35.0"
 	testVersionPath = "/version"
+	testKubeconfig  = "hub.yaml"
 )
 
 var testProfileResource = cp.ClusterProfileSchemeGroupVersionResource.Resource
@@ -398,7 +399,14 @@ func waitObservation(t *testing.T, done <-chan observationResult) observationRes
 
 func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.Request) bool) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(observationHandler(t, intercept))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func observationHandler(t *testing.T, intercept func(http.ResponseWriter, *http.Request) bool) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if intercept(w, r) {
 			return
 		}
@@ -426,9 +434,7 @@ func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.R
 		if err := json.NewEncoder(w).Encode(body); err != nil && r.Context().Err() == nil {
 			t.Error(err)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
 func TestUnitRunPreservesContextErrors(t *testing.T) {
@@ -785,6 +791,7 @@ func TestUnitInvalidSubmissionMetadataCannotReplaceReports(t *testing.T) {
 		{"dirty suite", func(o *Options) { o.Suite.Dirty = true }},
 		{"missing contact", func(o *Options) { o.Implementation.Contact = nil }},
 		{"missing host", func(o *Options) { o.Implementation.URL = "https://:8443" }},
+		{"invalid port", func(o *Options) { o.Implementation.Reproduction = "https://[::1]:65536/run" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, k, c := decisionOptions(t)
@@ -1109,6 +1116,57 @@ func TestUnitRunDiscoverySharesDeadline(t *testing.T) {
 	result := waitObservation(t, done)
 	if result.err == nil || result.report.Result != Undetermined {
 		t.Fatalf("result=%s err=%v", result.report.Result, result.err)
+	}
+}
+
+func TestUnitInjectedClientsRequireValidServer(t *testing.T) {
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected request to %s", req.URL.Host)
+		return nil, errors.New("unexpected request")
+	})
+	for _, host := range []string{"http://:8080", "https://hub:65536", "https://hub:0", "ftp://hub", "http://user@hub"} {
+		cfg := &rest.Config{Host: host}
+		k, err := kubernetes.NewForConfigAndClient(cfg, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := cpclient.NewForConfigAndClient(cfg, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o, fakeKube, _ := sampleOptions()
+		o.Kubernetes = k
+		if reports, err := RunAll(t.Context(), o); err == nil || reports != nil {
+			t.Errorf("Kubernetes server %q produced %d reports, err=%v", host, len(reports), err)
+		}
+		o.Kubernetes, o.ClusterInventory = fakeKube, c
+		if reports, err := RunAll(t.Context(), o); err == nil || reports != nil || len(fakeKube.Actions()) != 0 {
+			t.Errorf("inventory server %q produced %d reports, err=%v", host, len(reports), err)
+		}
+	}
+}
+
+func TestUnitUninitializedRESTClientsFailBeforeObservation(t *testing.T) {
+	for _, client := range []rest.Interface{nil, (*rest.RESTClient)(nil), &rest.RESTClient{}} {
+		for _, target := range []string{"Kubernetes", "ClusterInventory"} {
+			o, k, c := sampleOptions()
+			if target == "Kubernetes" {
+				o.Kubernetes = kubernetes.New(client)
+			} else {
+				o.ClusterInventory = cpclient.New(client)
+			}
+			reports, err := RunAll(t.Context(), o)
+			if err == nil || !strings.Contains(err.Error(), target) || reports != nil {
+				t.Fatalf("%s with %T REST client: got %d reports, err=%v", target, client, len(reports), err)
+			}
+			r, err := Run(t.Context(), o)
+			if err == nil || WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
+				t.Fatalf("%s with %T REST client: expected unwritable diagnostics", target, client)
+			}
+			if len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+				t.Fatalf("%s with %T REST client: observation started", target, client)
+			}
+		}
 	}
 }
 

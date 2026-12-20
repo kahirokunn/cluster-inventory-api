@@ -204,6 +204,8 @@ type ConformanceReport struct {
 
 // Options scopes an observation run. Injected clients allow downstream runners
 // to reuse their connection; neither client is used to mutate resources.
+// Supply Config or Kubeconfig/Context to build missing clients. Leave all
+// three unset when supplying both clients.
 // Each selected profile gets its own report, so selecting more than one
 // requires ReportPerAPI.
 type Options struct {

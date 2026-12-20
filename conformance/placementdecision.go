@@ -137,6 +137,8 @@ var placementDecisionResource = servedResource{
 	namespacedCheck:   CheckPlacementDecisionNamespaced,
 }
 
+var errMissingDecisionNamespace = errors.New("environment.decisionNamespace is required")
+
 var placementDecisionProducer = profile{
 	name:     PlacementDecisionProducerProfile,
 	api:      PlacementDecisionAPI,
@@ -153,7 +155,7 @@ var placementDecisionProducer = profile{
 	},
 	validateEnvironment: func(e Environment) error {
 		if strings.TrimSpace(e.DecisionNamespace) == "" {
-			return errors.New("decision-namespace is required: select the namespace a scheduler publishes to")
+			return errMissingDecisionNamespace
 		}
 		return validateNamespaceName(e.DecisionNamespace)
 	},
