@@ -279,7 +279,7 @@ one revision still fail.
 | Option | Meaning |
 | --- | --- |
 | `--kubeconfig`, `--context` | Connection to the inventory cluster; standard Kubernetes loading rules apply when omitted |
-| `--namespace` | Required inventory namespace |
+| `--namespace` | Inventory namespace, required when the ClusterProfile profile runs |
 | `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
 | `--decision-namespace` | Namespace a scheduler publishes PlacementDecisions to; required when that profile is selected |
@@ -294,8 +294,14 @@ one revision still fail.
 | `--report-output` | `single` (default) or `per-api`; more than one selected profile requires `per-api` |
 
 Unknown APIs, profiles, or features fail the run. A claimed feature must belong
-to a selected profile. Use `--test-filter` to select
-observer checks during development and Go test `-v` to control verbosity. Use
+to a selected profile.
+
+During development, `--test-filter` matches checks
+across the selected profiles. For example, when both APIs are selected,
+`--test-filter PlacementDecision` observes only PlacementDecisions and writes
+only their report. Files from earlier runs for excluded profiles remain
+unchanged. No match across the selection fails the run.
+Use Go test `-v` to control verbosity. Use
 `go test -run '^TestConformance$' . -args -help` from `conformance/` for all flags,
 including implementation and suite metadata.
 
@@ -335,14 +341,32 @@ func TestClusterInventoryConformance(t *testing.T) {
 
 Run this test with `go test -count=1 -run '^TestClusterInventoryConformance$' -v .`,
 passing the observer flags after `-args` as in [Running Tests](#running-tests).
-An implementation's CI can prepare the inventory, execute this test, and retain
-the reports as artifacts.
+Use a fresh `--report-dir` for each CI run so a failed invocation cannot
+publish an earlier run's reports as its artifacts.
 
 For programmatic configuration, `RunConformance(t, options)` accepts per-run
 `Options`, including connection settings or explicit clients. `Run(ctx, options)`
 returns a typed report and an error without invoking Go test failure handlers;
 `RunAll(ctx, options)` does the same for several selected profiles and returns one
-report per profile.
+report per matching profile. In Go, nil and empty `Options.APIs` and
+`Options.Profiles` slices both mean that selector is unset.
+
+If `Run` receives invalid selectors, multiple profiles or invalid shared
+options, cannot initialize the clients or matches no checks, it returns
+check diagnostics without a profile name or API.
+`WriteReports` rejects these diagnostics.
+For profile-specific setup errors, such as a missing decision namespace,
+`Run` returns a diagnostic report that the caller can choose to write.
+Selected checks are `unknown` and checks excluded by the filter remain `skipped`.
+
+`RunAll` and the CLI validate the inputs of every matching profile before
+observation. An invalid kubeconfig or context, missing or invalid namespace
+name, negative expected count, invalid shared option, conflicting output
+path or filter that matches no checks leaves existing files untouched.
+An excluded profile needs no namespace.
+The PlacementDecision profile only lists referenced ClusterProfiles when
+the reference resolution check runs.
+
 `RegisterFlags` configures an independent `flag.FlagSet`. The `TestConformance`
 entry point uses observer flags registered on `flag.CommandLine` at import time.
 
@@ -370,11 +394,11 @@ capability rather than an additional normative requirement in the KEP.
 | `unknown` | At least one of those checks could not be determined, or a run error occurred, without a failure |
 | `failure` | A Required check found a violation, or a claimed feature did not meet its requirement |
 
-Precedence is `failure`, `unknown`, `partial`, then `success`. No selected checks
-produces `unknown` and a non-zero exit. A Go test exit code alone is not a
-conformance declaration; inspect the report's result and claimed features.
-The runner writes the report even when a check fails or verification is
-incomplete, and exits unsuccessfully for any result other than `success`.
+Precedence is `failure`, `unknown`, `partial`, then `success`. Inspect the
+report's result and claimed features when determining conformance.
+With valid inputs, the runner writes the report even when
+a check fails or verification is incomplete. It exits unsuccessfully for any
+result other than `success`.
 
 For access or discovery errors, check the kubeconfig and permissions before
 rerunning. If no selected profiles exist, verify registration, inventory

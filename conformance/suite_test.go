@@ -428,6 +428,214 @@ func observationServer(t *testing.T, intercept func(http.ResponseWriter, *http.R
 	return server
 }
 
+func TestUnitRunAllRejectsAmbiguousOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		apis, profiles []string
+		perAPI         bool
+	}{
+		{"unknown API", []string{"typo"}, nil, true},
+		{"unknown profile", []string{PlacementDecisionAPI}, []string{"typo"}, true},
+		{"mismatched selection", []string{PlacementDecisionAPI}, []string{ProducerProfile}, true},
+		{"shared path", []string{ClusterProfileAPI, PlacementDecisionAPI}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, k, c := decisionOptions(t)
+			o.APIs, o.Profiles, o.ReportPerAPI = tc.apis, tc.profiles, tc.perAPI
+			reports, err := RunAll(context.Background(), o)
+			if err == nil || len(reports) != 0 || len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+				t.Fatalf("unexpected observation or output: %d reports, err=%v", len(reports), err)
+			}
+		})
+	}
+}
+
+func TestUnitRunAllRejectsInvalidOptionsBeforeObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Options)
+	}{
+		{"feature typo", func(o *Options) { o.SupportedFeatures = []string{"OrderedDecisionSlice"} }},
+		{"invalid timeout", func(o *Options) { o.Timeout = -time.Second }},
+		{"submission filter", func(o *Options) { o.TestFilter = RequiredLabel }},
+		{"invalid filter", func(o *Options) { o.RunMode, o.TestFilter = Development, "(" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, k, c := decisionOptions(t)
+			tc.change(&o)
+			reports, err := RunAll(context.Background(), o)
+			if err == nil || len(reports) != 0 || len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+				t.Fatalf("unexpected observation or output: %d reports, err=%v", len(reports), err)
+			}
+		})
+	}
+}
+
+func TestUnitInvalidSubmissionMetadataCannotReplaceReports(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Options)
+	}{
+		{"short revision", func(o *Options) { o.Implementation.Revision = "abc123" }},
+		{"dirty suite", func(o *Options) { o.Suite.Dirty = true }},
+		{"missing contact", func(o *Options) { o.Implementation.Contact = nil }},
+		{"missing host", func(o *Options) { o.Implementation.URL = "https://:8443" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, k, c := decisionOptions(t)
+			tc.change(&o)
+			r, err := Run(context.Background(), o)
+			if err == nil || r.Result != Undetermined || len(r.Errors) == 0 {
+				t.Fatalf("missing diagnostic for invalid submission: result=%s err=%v", r.Result, err)
+			}
+			for _, perAPI := range []bool{false, true} {
+				if err := WriteReports(t.TempDir(), []string{ReportFormatYAML}, perAPI, r); err == nil {
+					t.Errorf("wrote invalid submission, perAPI=%v", perAPI)
+				}
+			}
+			o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+			o.ReportPerAPI = true
+			reports, err := RunAll(context.Background(), o)
+			if err == nil || len(reports) != 0 || len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+				t.Fatalf("unexpected observation or output: %d reports, err=%v", len(reports), err)
+			}
+		})
+	}
+}
+
+func TestUnitFilteredSetupFailureRetainsSkippedChecks(t *testing.T) {
+	o, _, _ := sampleOptions()
+	o.RunMode, o.TestFilter, o.Namespace = Development, CheckNamespaced, "missing"
+	r, err := Run(context.Background(), o)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected a missing namespace, got %v", err)
+	}
+	stats := r.Profiles[0].Statistics
+	if findResult(t, r, CheckNamespaced).Outcome != Unknown || stats.Unknown != 1 ||
+		findResult(t, r, CheckAPIAvailability).Outcome != Skipped || stats.Skipped != len(catalog)-1 {
+		t.Fatalf("setup failure affected excluded checks: %+v", r.Profiles[0])
+	}
+}
+
+func TestUnitRunAllValidatesEveryMatchingProfileBeforeObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Options)
+	}{
+		{"inventory missing", func(o *Options) { o.Namespace = "" }},
+		{"decision namespace missing", func(o *Options) { o.DecisionNamespace = "" }},
+		{"negative count", func(o *Options) { o.ExpectedClusters = -1 }},
+		{"invalid inventory name", func(o *Options) { o.Namespace = "bad/name" }},
+		{"invalid decision namespace", func(o *Options) { o.DecisionNamespace = "Not a namespace" }},
+		{"blank inventory", func(o *Options) { o.Namespace = "  " }},
+		{"single profile without namespace", func(o *Options) {
+			o.APIs, o.DecisionNamespace = []string{PlacementDecisionAPI}, "  "
+		}},
+		{"single profile without checks", func(o *Options) {
+			o.APIs, o.RunMode, o.TestFilter = nil, Development, "NoSuchCheck"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, k, c := decisionOptions(t)
+			o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+			o.ReportPerAPI = true
+			tc.change(&o)
+			reports, err := RunAll(context.Background(), o)
+			if err == nil || len(reports) != 0 || len(k.Actions()) != 0 || len(c.Actions()) != 0 {
+				t.Fatalf("unexpected observation or output: %d reports, err=%v", len(reports), err)
+			}
+		})
+	}
+}
+
+func TestUnitFilteredChecksSkipUnneededLists(t *testing.T) {
+	for _, tc := range []struct {
+		api, check string
+		lists      int
+	}{
+		{ClusterProfileAPI, CheckNamespaced, 0},
+		{PlacementDecisionAPI, CheckPlacementDecisionNamespaced, 0},
+		{PlacementDecisionAPI, CheckDecisionKeyCorrelation, 1},
+		{PlacementDecisionAPI, CheckReferenceResolution, 2},
+	} {
+		t.Run(tc.check, func(t *testing.T) {
+			o, _, c := decisionOptions(t, sampleDecision("d", testScheduler))
+			o.RunMode, o.APIs, o.TestFilter = Development, []string{tc.api}, tc.check
+			r, _ := Run(context.Background(), o)
+			if r.Result != Partial || findResult(t, r, tc.check).Outcome != Passed || len(c.Actions()) != tc.lists {
+				t.Fatalf("result=%s, got %d requests, want %d", r.Result, len(c.Actions()), tc.lists)
+			}
+		})
+	}
+}
+
+func TestUnitRunAllFiltersAcrossProfiles(t *testing.T) {
+	o, _, c := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.RunMode, o.ReportPerAPI = Development, true
+	o.TestFilter = PlacementDecisionAPI
+	o.Namespace = ""
+	reports, err := RunAll(context.Background(), o)
+	if err != nil || len(reports) != 1 || reports[0].Profiles[0].API != PlacementDecisionAPI {
+		t.Fatalf("got %d reports, err=%v", len(reports), err)
+	}
+	o.TestFilter = "NoSuchLabel"
+	c.ClearActions()
+	if _, err := RunAll(context.Background(), o); err == nil || !strings.Contains(err.Error(), "no checks selected") {
+		t.Fatalf("expected no checks selected, got %v", err)
+	}
+	single := o
+	single.APIs = []string{PlacementDecisionAPI}
+	for _, ns := range []string{testDecisions, ""} {
+		single.DecisionNamespace = ns
+		r, err := Run(context.Background(), single)
+		if err == nil || !strings.Contains(err.Error(), "no checks selected") ||
+			WriteReports(t.TempDir(), []string{ReportFormatYAML}, false, r) == nil {
+			t.Fatalf("filter without matching checks, namespace %q: %v", ns, err)
+		}
+	}
+	if len(c.Actions()) != 0 {
+		t.Fatal("observed resources with no matching checks")
+	}
+	o.TestFilter = PlacementDecisionAPI
+	o.SupportedFeatures = []string{"OrderedDecisionSlice"}
+	if reports, err := RunAll(context.Background(), o); err == nil || len(reports) != 0 {
+		t.Fatalf("an invalid feature produced %d reports, err=%v", len(reports), err)
+	}
+}
+
+func TestUnitRunRejectsWritesWithoutASelectedProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		apis, profiles []string
+	}{
+		{"unknown API", []string{"typo"}, nil},
+		{"unknown profile", []string{PlacementDecisionAPI}, []string{"typo"}},
+		{"mismatch", []string{PlacementDecisionAPI}, []string{ProducerProfile}},
+		{"multiple profiles", []string{PlacementDecisionAPI, ClusterProfileAPI}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, _ := decisionOptions(t)
+			o.APIs, o.Profiles = tc.apis, tc.profiles
+			r, err := Run(context.Background(), o)
+			if err == nil || len(r.Profiles) != 1 || r.Result != Undetermined {
+				t.Fatalf("expected one diagnostic profile, got %d with err=%v", len(r.Profiles), err)
+			}
+			if tc.name == "unknown profile" {
+				if got := findResult(t, r, CheckPlacementDecisionAPIAvailability); got.Outcome != Unknown {
+					t.Fatalf("unexpected PlacementDecision diagnostic: %+v", got)
+				}
+			}
+			dir := t.TempDir()
+			for _, perAPI := range []bool{true, false} {
+				if err := WriteReports(dir, []string{ReportFormatYAML}, perAPI, r); err == nil {
+					t.Errorf("wrote a report without a selected profile, perAPI=%v", perAPI)
+				}
+			}
+		})
+	}
+}
+
 func TestUnitRunDiscoveryCancellation(t *testing.T) {
 	for _, connection := range []string{"configured", "injected"} {
 		for _, path := range []string{testVersionPath, "/apis/" + cp.GroupVersion.String()} {

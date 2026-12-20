@@ -42,17 +42,17 @@ var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func validURL(s string) bool {
 	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
 }
 
-func validateMetadata(r ConformanceReport) error {
+func validateMetadata(implementation Implementation, suite Source) error {
 	var errs []error
 	for _, field := range []struct{ name, value string }{
-		{"implementation.mode", r.Implementation.Mode},
-		{"implementation.organization", r.Implementation.Organization},
-		{"implementation.project", r.Implementation.Project},
-		{"implementation.version", r.Implementation.Version},
-		{"suite.version", r.Suite.Version},
+		{"implementation.mode", implementation.Mode},
+		{"implementation.organization", implementation.Organization},
+		{"implementation.project", implementation.Project},
+		{"implementation.version", implementation.Version},
+		{"suite.version", suite.Version},
 	} {
 		if strings.TrimSpace(field.value) == "" {
 			errs = append(errs, fmt.Errorf("%s is required", field.name))
@@ -61,7 +61,7 @@ func validateMetadata(r ConformanceReport) error {
 	for _, source := range []struct {
 		name  string
 		value Source
-	}{{"implementation", r.Implementation.Source}, {"suite", r.Suite.Source}} {
+	}{{"implementation", implementation.Source}, {"suite", suite}} {
 		if !commitPattern.MatchString(source.value.Revision) {
 			errs = append(errs, fmt.Errorf("%s.revision must be a full source commit", source.name))
 		}
@@ -69,10 +69,10 @@ func validateMetadata(r ConformanceReport) error {
 			errs = append(errs, fmt.Errorf("%s source must be clean for submission", source.name))
 		}
 	}
-	if !validURL(r.Implementation.URL) {
+	if !validURL(implementation.URL) {
 		errs = append(errs, errors.New("implementation.url must be an absolute HTTP(S) URL"))
 	}
-	if !validURL(r.Implementation.Reproduction) {
+	if !validURL(implementation.Reproduction) {
 		errs = append(
 			errs,
 			errors.New(
@@ -80,10 +80,10 @@ func validateMetadata(r ConformanceReport) error {
 			),
 		)
 	}
-	if len(r.Implementation.Contact) == 0 {
+	if len(implementation.Contact) == 0 {
 		errs = append(errs, errors.New("implementation.contact is required"))
 	}
-	for _, contact := range r.Implementation.Contact {
+	for _, contact := range implementation.Contact {
 		if strings.TrimSpace(contact) == "" {
 			errs = append(errs, errors.New("implementation.contact entries must not be empty"))
 		}
@@ -135,7 +135,7 @@ func validateSubmission(r ConformanceReport, p profile) error {
 	if r.RunMode != Submission {
 		return errors.New("development reports cannot be submitted")
 	}
-	if err := validateMetadata(r); err != nil {
+	if err := validateMetadata(r.Implementation, r.Suite.Source); err != nil {
 		return err
 	}
 	if r.Environment.KubernetesVersion == "" {
@@ -166,7 +166,7 @@ func validateProfile(pr ProfileReport, p profile) error {
 		return errors.New("unknown profile, API, or role")
 	}
 	if err := validateFeatures(pr.SupportedFeatures, p.features); err != nil {
-		return err
+		return fmt.Errorf("profile %s: %w", p.name, err)
 	}
 	if len(pr.Tests) != len(p.catalog) {
 		return fmt.Errorf("incomplete catalog: expected %d checks, got %d", len(p.catalog), len(pr.Tests))
@@ -231,15 +231,15 @@ func WriteReports(dir string, formats []string, perAPI bool, r ConformanceReport
 	if err := validateFormats(formats); err != nil {
 		return err
 	}
+	if len(r.Profiles) != 1 {
+		return errors.New("report output requires exactly one profile")
+	}
+	p, ok := lookupProfile(r.Profiles[0].Name)
+	if !ok || p.api != r.Profiles[0].API {
+		return errors.New("report output requires a registered profile and matching API")
+	}
 	base := "report"
 	if perAPI {
-		if len(r.Profiles) != 1 {
-			return errors.New("per-api output requires a report with exactly one profile")
-		}
-		p, ok := lookupProfile(r.Profiles[0].Name)
-		if !ok || p.api != r.Profiles[0].API {
-			return errors.New("per-api output requires a registered profile and matching API")
-		}
 		base += "-" + strings.ToLower(p.api)
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {

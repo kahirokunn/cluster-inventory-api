@@ -248,5 +248,5 @@ type profile struct {
 	// namespaceColumn heads the matrix column showing that namespace.
 	namespaceColumn string
 	// observe reads the implementation's output once and returns the check for each requirement.
-	observe func(context.Context, Options, *ConformanceReport) (func(Requirement) TestResult, error)
+	observe func(context.Context, Options, *ConformanceReport, map[string]bool) (func(Requirement) TestResult, error)
 }
