@@ -21,9 +21,9 @@ import (
 
 	_ "github.com/onsi/ginkgo/v2"
 
-	"sigs.k8s.io/cluster-inventory-api/conformance"
+	"sigs.k8s.io/cluster-inventory-api/conformance/cli"
 )
 
 func TestConformance(t *testing.T) {
-	conformance.TestConformance(t)
+	cli.RunConformance(t)
 }

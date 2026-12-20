@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1158,104 +1157,6 @@ func TestUnitRunBlockedFakeDiscovery(t *testing.T) {
 				t.Fatal("late discovery result changed the returned report")
 			}
 		})
-	}
-}
-
-func TestUnitFlagHelp(t *testing.T) {
-	fs := flag.NewFlagSet("observer", flag.ContinueOnError)
-	var output bytes.Buffer
-	fs.SetOutput(&output)
-	RegisterFlags(fs, &Options{})
-	if err := fs.Parse([]string{"-help"}); !errors.Is(err, flag.ErrHelp) {
-		t.Fatalf("help error: %v", err)
-	}
-	if output.Len() == 0 || strings.Contains(output.String(), "panic calling String") {
-		t.Fatalf("invalid help output: %s", output.String())
-	}
-}
-
-func TestUnitLegacyFilters(t *testing.T) {
-	const legacyRequired = "--ginkgo.label-filter=Required"
-	for _, owner := range []string{"observer", "ginkgo"} {
-		for _, tc := range []struct {
-			name      string
-			args      []string
-			mode      string
-			selection string
-			result    Result
-			wantErr   string
-		}{
-			{name: "unfiltered"},
-			{name: "legacy", args: []string{legacyRequired}, selection: RequiredLabel},
-			{name: "current", args: []string{"--test-filter=Required"}, selection: RequiredLabel},
-			{
-				name:      "combined",
-				args:      []string{legacyRequired, "--test-filter=Optional || " + CheckManagerValue},
-				selection: CheckManagerValue, result: Partial,
-			},
-			{
-				name:      "reverse order",
-				args:      []string{"--test-filter=Optional || " + CheckManagerValue, legacyRequired},
-				selection: CheckManagerValue, result: Partial,
-			},
-			{name: "no match", args: []string{"--ginkgo.label-filter=NoSuchLabel"}, wantErr: "no checks selected"},
-			{
-				name:    "disjoint",
-				args:    []string{legacyRequired, "--test-filter=Optional"},
-				wantErr: "no checks selected",
-			},
-			{
-				name: "submission", args: []string{legacyRequired}, mode: Submission,
-				wantErr: "submission runs cannot filter checks",
-			},
-		} {
-			t.Run(owner+"/"+tc.name, func(t *testing.T) {
-				fs := flag.NewFlagSet("observer", flag.ContinueOnError)
-				if owner == "ginkgo" {
-					fs.String("ginkgo.label-filter", "", "Ginkgo-owned filter")
-					fs.Bool("ginkgo.v", false, "Ginkgo-owned verbosity")
-				}
-				o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
-				o.RunMode = Development
-				o.SupportedFeatures = nil
-				if tc.mode != "" {
-					o.RunMode = tc.mode
-				}
-				RegisterFlags(fs, &o)
-				registerLegacyFlags(fs)
-				if err := fs.Parse(tc.args); err != nil {
-					t.Fatal(err)
-				}
-				originalFilter := o.TestFilter
-				r, err := Run(context.Background(), optionsWithLegacyFilter(fs, o))
-				if o.TestFilter != originalFilter {
-					t.Fatal("filter changed in caller-owned options")
-				}
-				if tc.wantErr != "" {
-					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-						t.Fatalf("expected %q, got %v", tc.wantErr, err)
-					}
-					return
-				}
-				wantResult := tc.result
-				if wantResult == "" {
-					wantResult = Success
-				}
-				if r.Result != wantResult || (err == nil) != (wantResult == Success) {
-					t.Fatalf("result=%s err=%v", r.Result, err)
-				}
-				for _, check := range r.Profiles[0].Tests {
-					want := Skipped
-					if tc.selection == "" || check.ID == tc.selection ||
-						(tc.selection == RequiredLabel && check.Feature == "") {
-						want = Passed
-					}
-					if check.Outcome != want {
-						t.Fatalf("unexpected selection: %+v", check)
-					}
-				}
-			})
-		}
 	}
 }
 

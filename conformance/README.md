@@ -296,8 +296,22 @@ one revision still fail.
 | `--report-format` | `html`, `yaml`, or both; defaults to `html` |
 | `--report-output` | `single` (default) or `per-api`; more than one selected profile requires `per-api` |
 
-Unknown APIs, profiles, or features fail the run. A claimed feature must belong
-to a selected profile.
+Omit both selectors to run only the ClusterProfile producer. Setting
+`--decision-namespace` or `--scheduler-name` alone does not select PlacementDecision.
+The standard runner rejects positional arguments. Go stops parsing flags at
+the first one, so pass each list as one argument, for example
+`--apis=ClusterProfile,PlacementDecision`. The test rejects a separate
+value starting with `--`, a registered flag such as `-context=local`, or
+a help flag such as `-h` or `-help`. This also covers custom Go flags
+registered by the test binary. Use `=` to pass a literal value that looks
+like a flag, as in `--mode=--context=local` or `--extra-arg=--verbose`.
+An empty `--apis`, `--profiles` or `--report-format` list fails the run, as do unknown
+APIs, profiles, or features. A claimed feature must belong to a selected profile.
+An empty `--supported-features` list claims no optional capabilities.
+
+Omit `--kubeconfig` and `--context` to use the standard Kubernetes loading rules.
+The CLI rejects explicit blank values for these flags, `--report-dir`,
+`--run-mode`, `--mode` and `--suite-version`, and non-positive timeouts.
 
 During development, `--test-filter` matches checks
 across the selected profiles. For example, when both APIs are selected,
@@ -326,7 +340,9 @@ alone does not identify the suite used to test an implementation. A local
 workspace or replacement can be used for suite development; reports must identify
 the actual suite source, as described in the [submission guide](reports/README.md).
 
-Add the following entry point in `conformance_test.go`:
+#### Use the standard test runner
+
+In a dedicated test package, add this entry point to `conformance_test.go`:
 
 ```go
 package conformance_test
@@ -334,22 +350,47 @@ package conformance_test
 import (
 	"testing"
 
-	"sigs.k8s.io/cluster-inventory-api/conformance"
+	"sigs.k8s.io/cluster-inventory-api/conformance/cli"
 )
 
 func TestClusterInventoryConformance(t *testing.T) {
-	conformance.TestConformance(t)
+	cli.RunConformance(t)
 }
 ```
 
-Run this test with `go test -count=1 -run '^TestClusterInventoryConformance$' -v .`,
-passing the observer flags after `-args` as in [Running Tests](#running-tests).
-Use a fresh `--report-dir` for each CI run so a failed invocation cannot
-publish an earlier run's reports as its artifacts.
+Run `go test -count=1 -run '^TestClusterInventoryConformance$' -v .` with
+the flags after `-args` as in [Running Tests](#running-tests). Use a fresh
+`--report-dir` for each CI run so a failed invocation cannot publish an
+earlier run's reports.
 
-For programmatic configuration, `RunConformance(t, options)` accepts per-run
-`Options`, including connection settings or explicit clients. `Run(ctx, options)`
-returns a typed report and an error without invoking Go test failure handlers;
+Importing `conformance/cli` registers both profiles' flags on Go's
+`flag.CommandLine`. Go parses them for the whole test binary, even when
+the test filter excludes conformance. If your binary already defines
+`--kubeconfig`, `--scheduler-name` or another suite flag, use the options
+API below to avoid duplicate flag registrations.
+
+#### Supply options from your own test or command
+
+Importing `conformance` alone registers no suite flags. Your program
+controls argument parsing and passes its selections to the suite.
+For example, a scheduler test with an existing Kubernetes REST config
+can run the PlacementDecision checks and save reports in its CI artifacts.
+
+```go
+conformance.RunConformance(t, conformance.Options{
+	Config:            cfg,
+	APIs:              []string{conformance.PlacementDecisionAPI},
+	DecisionNamespace: "decisions",
+	SchedulerName:     "fleet-scheduler",
+	ReportDirectory:   "artifacts/placement",
+})
+```
+
+Use named fields in `Options` literals. A zero timeout and an empty report
+directory select the defaults. Check for missing or explicitly blank values
+in your own parser before invoking the suite.
+
+`Run(ctx, options)` returns a typed report and an error without invoking Go test failure handlers;
 `RunAll(ctx, options)` does the same for several selected profiles and returns one
 report per matching profile. In Go, nil and empty `Options.APIs` and
 `Options.Profiles` slices both mean that selector is unset.
@@ -376,9 +417,6 @@ path or filter that matches no checks leaves existing files untouched.
 An excluded profile needs no namespace.
 The PlacementDecision profile only lists referenced ClusterProfiles when
 the reference resolution check runs.
-
-`RegisterFlags` configures an independent `flag.FlagSet`. The `TestConformance`
-entry point uses observer flags registered on `flag.CommandLine` at import time.
 
 ### Interpreting Results
 
@@ -434,7 +472,7 @@ the binary if it differs from the build output directory. Execute it with Go
 test flags followed by observer options:
 
 ```sh
-"$CONFORMANCE_BIN_DIR/conformance.test" -test.run '^TestConformance$' -test.v \
+"$CONFORMANCE_BIN_DIR/conformance.test" -test.run='^TestConformance$' -test.v \
     --kubeconfig /absolute/path/hub.kubeconfig \
     --context inventory-hub \
     --namespace fleet-system \
