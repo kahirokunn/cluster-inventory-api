@@ -340,14 +340,18 @@ func ReadReport(path string) (ConformanceReport, error) {
 	if err != nil {
 		return ConformanceReport{}, err
 	}
+	return decodeReport(path, data)
+}
+
+func decodeReport(path string, data []byte) (ConformanceReport, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	var report ConformanceReport
-	if err = decoder.Decode(&report); err != nil {
+	if err := decoder.Decode(&report); err != nil {
 		return report, fmt.Errorf("decode %s: %w", path, err)
 	}
 	var extra any
-	if err = decoder.Decode(&extra); err != io.EOF {
+	if err := decoder.Decode(&extra); err != io.EOF {
 		return report, fmt.Errorf("%s must contain exactly one report document", path)
 	}
 	return report, nil
@@ -359,48 +363,128 @@ var reportHTML string
 var htmlReport = template.Must(template.New("report").Parse(reportHTML))
 
 // WriteReports atomically replaces each file after rendering is complete.
+// Pass "." to write in the current directory. An empty path is invalid.
 func WriteReports(dir string, formats []string, perAPI bool, r ConformanceReport) error {
+	return writeReports(dir, formats, perAPI, []ConformanceReport{r})
+}
+
+// Check every selected destination before replacing the first file. Each
+// rename is atomic, but a later I/O failure can still interrupt the batch.
+func writeReports(dir string, formats []string, perAPI bool, reports []ConformanceReport) error {
 	if len(formats) == 0 {
 		return errors.New("at least one report format is required")
 	}
 	if err := validateFormats(formats); err != nil {
 		return err
 	}
-	if len(r.Profiles) != 1 {
-		return errors.New("report output requires exactly one profile")
+	var uniqueFormats []string
+	for _, format := range formats {
+		if !slices.Contains(uniqueFormats, format) {
+			uniqueFormats = append(uniqueFormats, format)
+		}
 	}
-	p, ok := lookupProfile(r.Profiles[0].Name)
-	if !ok || p.api != r.Profiles[0].API {
-		return errors.New("report output requires a registered profile and matching API")
+	for _, r := range reports {
+		if len(r.Profiles) != 1 {
+			return errors.New("report output requires exactly one profile")
+		}
+		p, ok := lookupProfile(r.Profiles[0].Name)
+		if !ok || p.api != r.Profiles[0].API {
+			return errors.New("report output requires a registered profile and matching API")
+		}
 	}
-	base := "report"
-	if perAPI {
-		base += "-" + strings.ToLower(p.api)
-	}
+	dir = reportDirectoryPath(dir)
+	// Resolve all directory components before checking for conflicts. A
+	// missing directory followed by ".." can mask an existing report.
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	for _, format := range slices.Compact(slices.Clone(formats)) {
-		var data bytes.Buffer
-		if format == ReportFormatHTML {
-			if err := htmlReport.Execute(&data, r); err != nil {
-				return err
-			}
-		} else {
-			encoder := yaml.NewEncoder(&data)
-			encoder.SetIndent(2)
-			if err := encoder.Encode(r); err != nil {
-				return err
-			}
-			if err := encoder.Close(); err != nil {
-				return err
+	bases := make([]string, len(reports))
+	for i, r := range reports {
+		base, err := reportBase(dir, uniqueFormats, perAPI, r.Profiles[0].API)
+		if err != nil {
+			return err
+		}
+		bases[i] = base
+	}
+	var errs []error
+	for i, r := range reports {
+		for _, format := range uniqueFormats {
+			path := bases[i] + "." + format
+			if err := writeReport(path, format, r); err != nil {
+				errs = append(errs, fmt.Errorf("write %s: %w", path, err))
 			}
 		}
-		if err := atomicWrite(filepath.Join(dir, base+"."+format), data.Bytes()); err != nil {
+	}
+	return errors.Join(errs...)
+}
+
+// On Windows, "C:" means the current directory on C. Appending a
+// separator directly would put both temporary and final files in the root.
+func reportDirectoryPath(dir string) string {
+	if strings.HasSuffix(dir, ":") && filepath.VolumeName(dir) == dir {
+		return dir + "."
+	}
+	return dir
+}
+
+// A missing destination and a dangling directory symlink can both return
+// os.ErrNotExist. Check that the CLI can actually create a file here.
+func checkReportDirectory(dir string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".conformance-*")
+	if err != nil {
+		return err
+	}
+	return errors.Join(file.Close(), os.Remove(file.Name()))
+}
+
+// Check once before the CLI observes the cluster and again before writing.
+// Rename replaces a final symlink itself, without following it to its target.
+func reportBase(dir string, formats []string, perAPI bool, api string) (string, error) {
+	base := "report"
+	if perAPI {
+		base += "-" + strings.ToLower(api)
+	}
+	// Preserve the directory exactly as the filesystem sees it. Cleaning
+	// link/.. before following the symlink could replace a different report.
+	if dir != "" {
+		if !os.IsPathSeparator(dir[len(dir)-1]) {
+			dir += string(os.PathSeparator)
+		}
+		base = dir + base
+	}
+	for _, format := range formats {
+		path := base + "." + format
+		info, err := os.Lstat(path)
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if err == nil && !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return "", fmt.Errorf("report path %q cannot be replaced", path)
+		}
+	}
+	return base, nil
+}
+
+func writeReport(path, format string, r ConformanceReport) error {
+	var data bytes.Buffer
+	if format == ReportFormatHTML {
+		if err := htmlReport.Execute(&data, r); err != nil {
+			return err
+		}
+	} else {
+		encoder := yaml.NewEncoder(&data)
+		encoder.SetIndent(2)
+		if err := encoder.Encode(r); err != nil {
+			return err
+		}
+		if err := encoder.Close(); err != nil {
 			return err
 		}
 	}
-	return nil
+	return atomicWrite(path, data.Bytes())
 }
 
 func validateFormats(formats []string) error {
@@ -413,7 +497,8 @@ func validateFormats(formats []string) error {
 }
 
 func atomicWrite(path string, data []byte) (err error) {
-	file, err := os.CreateTemp(filepath.Dir(path), ".conformance-*")
+	dir, _ := filepath.Split(path)
+	file, err := os.CreateTemp(dir, ".conformance-*")
 	if err != nil {
 		return err
 	}
@@ -461,7 +546,10 @@ func featureStatus(p ProfileReport, feature string) string {
 // suite/specification/API tuple; partial results never appear as conformant.
 func GenerateMatrix(reportsDirectory string, w io.Writer) error {
 	entries := []matrixEntry{}
-	err := filepath.WalkDir(reportsDirectory, func(path string, d fs.DirEntry, err error) error {
+	// Keep the root intact, including symlinks followed by "..". Walk
+	// relative paths so the matrix reads the same files the writer used.
+	dir := os.DirFS(reportDirectoryPath(reportsDirectory))
+	err := fs.WalkDir(dir, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -472,22 +560,22 @@ func GenerateMatrix(reportsDirectory string, w io.Writer) error {
 		if ext != ".yaml" && ext != ".yml" {
 			return nil
 		}
-		r, err := ReadReport(path)
+		data, err := fs.ReadFile(dir, path)
+		if err != nil {
+			return err
+		}
+		r, err := decodeReport(path, data)
 		if err != nil {
 			return err
 		}
 		if err = ValidateReport(r, true); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		relative, err := filepath.Rel(reportsDirectory, path)
-		if err != nil {
-			return err
-		}
-		entries = append(entries, matrixEntry{report: r, path: filepath.ToSlash(relative)})
+		entries = append(entries, matrixEntry{report: r, path: path})
 		return nil
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("read reports in %q: %w", reportsDirectory, err)
 	}
 	slices.SortFunc(entries, func(a, b matrixEntry) int {
 		x, y := a.report, b.report

@@ -456,8 +456,10 @@ making requests or writing reports.
 `Run(ctx, options)` returns a typed report and an error without invoking
 Go test failure handlers.
 `RunAll(ctx, options)` returns one report per matching profile once
-observation starts. It returns a nil slice and an error if validation
-or client initialization fails, or if the run is canceled before observation.
+observation starts. Set `Options.ReportPerAPI` when selecting multiple
+profiles, including when consuming reports in memory. The function returns
+a nil slice and an error if validation or client initialization fails, or
+if the run is canceled before observation.
 Check the slice length before indexing it.
 In Go, nil and empty `Options.APIs` and
 `Options.Profiles` slices both mean that selector is unset.
@@ -501,8 +503,18 @@ Selected checks are `unknown` and checks excluded by the filter remain `skipped`
 
 `RunAll` and the CLI validate the inputs of every matching profile before
 observation. An invalid kubeconfig or context, missing or invalid namespace
-name, negative expected count, invalid shared option, conflicting output
-path or filter that matches no checks leaves existing files untouched.
+name, negative expected count, invalid shared option, overlapping profile
+outputs or filter that matches no checks leaves existing files untouched.
+Before observation, the CLI creates the output directory if needed and
+checks that it can create and remove a temporary file. It checks for path
+conflicts such as a directory named `report.yaml` before observation and
+again before writing. If the deadline expires during these initial output
+checks, the CLI leaves earlier reports untouched.
+Each file is replaced atomically. If the report itself
+is a symlink, the write replaces the link and leaves its target alone.
+If a file fails to render or write, the CLI reports the error and still
+tries the remaining formats and profiles. Check for errors before using
+the files together. An earlier report may remain at the failed path.
 An excluded profile needs no namespace.
 Only the availability and namespace scope checks request API resource
 discovery. Only the reference resolution check lists ClusterProfiles

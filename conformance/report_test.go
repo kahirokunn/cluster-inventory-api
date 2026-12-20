@@ -19,6 +19,7 @@ package conformance
 import (
 	"bytes"
 	"context"
+	"html/template"
 	"os"
 	"path/filepath"
 	"strings"
@@ -543,6 +544,171 @@ func TestUnitSubmissionRejectsMixedEnvironmentsAndDuplicateUIDs(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), observed[0].UID) ||
 		!strings.Contains(err.Error(), observed[0].Name) || !strings.Contains(err.Error(), observed[1].Name) {
 		t.Fatalf("duplicate UID should identify both objects: %v", err)
+	}
+}
+
+func TestUnitReportPathConflictsPreserveEarlierFiles(t *testing.T) {
+	o, _, _ := decisionOptions(t, sampleDecision("d", testScheduler))
+	o.APIs = []string{ClusterProfileAPI, PlacementDecisionAPI}
+	o.ReportPerAPI = true
+	reports, err := RunAll(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, multi := range []bool{false, true} {
+		dir := t.TempDir()
+		first, last := "report.html", "report.yaml"
+		if multi {
+			first, last = "report-clusterprofile.html", "report-placementdecision.yaml"
+		}
+		path := filepath.Join(dir, first)
+		if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, last), 0700); err != nil {
+			t.Fatal(err)
+		}
+		formats := []string{ReportFormatHTML, ReportFormatYAML}
+		// Before MkdirAll, a missing path component hides the conflict.
+		dir = filepath.Join(dir, "new") + string(os.PathSeparator) + ".."
+		if multi {
+			err = writeReports(dir, formats, true, reports)
+		} else {
+			err = WriteReports(dir, formats, false, reports[0])
+		}
+		if err == nil || !strings.Contains(err.Error(), last) {
+			t.Fatalf("expected conflict at %s, got %v", last, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != "previous" {
+			t.Fatalf("conflict at %s replaced %s: %v", last, first, err)
+		}
+	}
+}
+
+func TestUnitCLIRejectsOutputConflictBeforeObservation(t *testing.T) {
+	o, k, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	o.ReportDirectory = t.TempDir()
+	o.ReportFormats = []string{ReportFormatHTML}
+	if err := os.Mkdir(filepath.Join(o.ReportDirectory, "report.html"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	viaNewDirectory := filepath.Join(o.ReportDirectory, "new") + string(os.PathSeparator) + ".."
+	for _, dir := range []string{o.ReportDirectory, viaNewDirectory} {
+		o.ReportDirectory = dir
+		if reports, err := runAll(t.Context(), defaults(o), true); err == nil || len(reports) != 0 || len(k.Actions()) != 0 {
+			t.Fatalf("CLI observed a cluster despite an output conflict: %v", err)
+		}
+	}
+	if _, err := RunAll(t.Context(), o); err != nil {
+		t.Fatalf("in-memory run required a writable output: %v", err)
+	}
+}
+
+func TestUnitCLIRejectsUnusableOutputDirectoryBeforeObservation(t *testing.T) {
+	o, k, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	dir := t.TempDir()
+	o.ReportDirectory = filepath.Join(dir, "reports")
+	if err := os.Symlink(filepath.Join(dir, "missing"), o.ReportDirectory); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if reports, err := runAll(t.Context(), defaults(o), true); err == nil || len(reports) != 0 || len(k.Actions()) != 0 {
+		t.Fatalf("CLI attempted observation with a dangling output directory symlink: %v", err)
+	}
+}
+
+func TestUnitReportDirectoryKeepsWindowsDriveRelativePaths(t *testing.T) {
+	drive := filepath.VolumeName(t.TempDir())
+	if !strings.HasSuffix(drive, ":") {
+		t.Skip("requires a Windows drive")
+	}
+	base, err := reportBase(reportDirectoryPath(drive), nil, false, "")
+	if err != nil || filepath.Clean(base) != drive+"report" {
+		t.Fatalf("unexpected drive-relative report path %q: %v", base, err)
+	}
+}
+
+func TestUnitReportDirectoryResolvesParentAfterSymlink(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "destination")
+	child := filepath.Join(destination, "child")
+	if err := os.MkdirAll(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	previous := filepath.Join(dir, "report.yaml")
+	if err := os.WriteFile(previous, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o, _, _ := sampleOptions(sampleProfile("a", testInventory, "id-a"))
+	o.ReportDirectory = link + string(os.PathSeparator) + ".."
+	parent, err := os.Stat(o.ReportDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(parent, target) {
+		t.Skip("filesystem resolves .. before following the symlink")
+	}
+	o.ReportFormats = []string{ReportFormatYAML}
+	reports, err := runAll(t.Context(), defaults(o), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReports(o.ReportDirectory, o.ReportFormats, false, reports); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(previous); err != nil || string(data) != "unrelated" {
+		t.Fatal("overwrote the report in the parent of the symlink")
+	}
+	var matrix bytes.Buffer
+	if err := GenerateMatrix(o.ReportDirectory, &matrix); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(matrix.String(), "[YAML](report.yaml)") {
+		t.Fatalf("matrix did not include the report at its relative path: %s", matrix.String())
+	}
+}
+
+func TestUnitHTMLFailureStillWritesYAML(t *testing.T) {
+	original := htmlReport
+	t.Cleanup(func() { htmlReport = original })
+	htmlReport = template.New("incomplete")
+
+	dir := t.TempDir()
+	r := completeReport(t)
+	formats := []string{ReportFormatHTML, ReportFormatYAML, ReportFormatHTML}
+	err := WriteReports(dir, formats, false, r)
+	if err == nil || strings.Count(err.Error(), "report.html") != 1 {
+		t.Fatalf("expected one HTML error for repeated format, got %v", err)
+	}
+	if got, err := ReadReport(filepath.Join(dir, "report.yaml")); err != nil || got.Date != r.Date {
+		t.Fatalf("expected YAML for the current run, got date %q, err=%v", got.Date, err)
+	}
+}
+
+func TestUnitWriteReportsReplacesLinkWithoutFollowingIt(t *testing.T) {
+	dir := t.TempDir()
+	path, target := filepath.Join(dir, "report.yaml"), filepath.Join(dir, "archive.yaml")
+	if err := os.WriteFile(target, []byte("archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := WriteReports(dir, []string{ReportFormatYAML}, false, completeReport(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadReport(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "archive" {
+		t.Fatal("replacing the report changed the link target")
 	}
 }
 
