@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
+	inventoryclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/typed/apis/v1alpha2"
 )
 
 const (
@@ -204,6 +205,24 @@ type decisionSnapshot struct {
 	unlisted map[string]bool
 }
 
+func listPlacementDecisions(ctx context.Context, o Options) (*cp.PlacementDecisionList, error) {
+	decisions, err := clientFor(ctx, func() inventoryclient.PlacementDecisionInterface {
+		api := o.ClusterInventory.ApisV1alpha2()
+		if invalidClient(api) {
+			return nil
+		}
+		return api.PlacementDecisions(o.DecisionNamespace)
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, err := decisions.List(ctx, metav1.ListOptions{})
+	if list == nil && err == nil {
+		return nil, errors.New("PlacementDecision client returned a nil list")
+	}
+	return list, err
+}
+
 func observePlacementDecisions(
 	ctx context.Context,
 	o Options,
@@ -214,14 +233,12 @@ func observePlacementDecisions(
 		return nil, err
 	}
 	s := decisionSnapshot{schedulerName: o.SchedulerName}
-	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
+	s.discovered = discoverResource(ctx, o, checks, placementDecisionResource)
 	s.listError = s.apiError
-	if s.apiError == nil && (len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]) {
+	needsList := len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]
+	if s.apiError == nil && needsList {
 		var list *cp.PlacementDecisionList
-		list, s.listError = o.ClusterInventory.ApisV1alpha2().PlacementDecisions(o.DecisionNamespace).List(
-			ctx,
-			metav1.ListOptions{},
-		)
+		list, s.listError = listPlacementDecisions(ctx, o)
 		if s.listError == nil {
 			slices.SortFunc(list.Items, func(a, b cp.PlacementDecision) int { return strings.Compare(a.Name, b.Name) })
 			s.namespaceDecisions = list.Items
@@ -315,7 +332,7 @@ func (s *decisionSnapshot) listReferencedProfiles(ctx context.Context, o Options
 			s.unlisted[namespace] = true
 			continue
 		}
-		list, err := o.ClusterInventory.ApisV1alpha2().ClusterProfiles(namespace).List(ctx, metav1.ListOptions{})
+		list, err := listClusterProfiles(ctx, o, namespace)
 		if err != nil {
 			s.profileErrors[namespace] = err
 			// A later cancellation belongs to the request it interrupts.
@@ -378,6 +395,9 @@ func decimalIndex(value string) string {
 func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	if req.ID == CheckPlacementDecisionAPIAvailability || req.ID == CheckPlacementDecisionNamespaced {
 		return checkAPI(req, s.discovered, placementDecisionResource, s.listError)
+	}
+	if s.apiError != nil {
+		return outcome(req, Unknown, "API discovery failed: "+s.apiError.Error())
 	}
 	if s.listError != nil {
 		return outcome(req, Unknown, "Cannot list placement decisions: "+s.listError.Error())

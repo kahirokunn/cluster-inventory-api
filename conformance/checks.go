@@ -22,7 +22,6 @@ import (
 	"slices"
 	"strings"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,8 +30,9 @@ import (
 
 // discovered is the served resource list of the API group version.
 type discovered struct {
-	resources *metav1.APIResourceList
-	apiError  error
+	resources     *metav1.APIResourceList
+	apiError      error
+	groupNotFound bool
 }
 
 // servedResource names a resource, how its listing is described, and the API checks that cover it.
@@ -61,7 +61,7 @@ func outcome(req Requirement, state Outcome, message string) TestResult {
 
 func checkAPI(req Requirement, s discovered, r servedResource, listError error) TestResult {
 	if s.apiError != nil {
-		if apierrors.IsNotFound(s.apiError) {
+		if s.groupNotFound {
 			return outcome(req, Failed, "API group version is not served")
 		}
 		return outcome(req, Unknown, "API discovery failed: "+s.apiError.Error())
@@ -88,6 +88,9 @@ func checkAPI(req Requirement, s discovered, r servedResource, listError error) 
 func check(req Requirement, s snapshot) TestResult {
 	if req.Scope == ScopeAPI {
 		return checkAPI(req, s.discovered, clusterProfileResource, s.profileError)
+	}
+	if s.apiError != nil {
+		return outcome(req, Unknown, "API discovery failed: "+s.apiError.Error())
 	}
 	if s.profileError != nil {
 		return outcome(req, Unknown, "Cannot list the inventory: "+s.profileError.Error())

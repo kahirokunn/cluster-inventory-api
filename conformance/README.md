@@ -461,10 +461,20 @@ In Go, nil and empty `Options.APIs` and
 
 If observation stops early, use `errors.Is(err, context.Canceled)` or
 `errors.Is(err, context.DeadlineExceeded)` to distinguish cancellation from a
-timeout. The report retains completed checks. In a multi-profile run, the
-error identifies the affected profiles. The shared deadline includes
-`/version`. A version request that fails while time remains allows development
-checks to proceed. Exhausting the run deadline stops further requests.
+timeout. A custom cancellation cause is also available through `errors.Is`.
+The report retains completed checks. If an injected client lookup or
+discovery method takes no context, it may finish in the background. The
+suite stops waiting at cancellation and ignores late results.
+In a multi-profile run, the error identifies the affected profiles.
+The shared deadline includes `/version`. If that request fails or returns
+a blank `gitVersion` while time remains, development runs log a warning
+and continue. Submissions retain version lookup errors
+alongside later observation failures. Exhausting the run deadline stops
+further requests. Observation starts with the first server version request.
+If cancellation occurs while preparing reports or obtaining the discovery client,
+the CLI preserves existing reports. After that call starts, the CLI writes
+a report for each selected profile. A profile that could not start before the
+deadline gets an `unknown` report, replacing any previous run at that path.
 
 If `Run` receives invalid selectors, multiple profiles or invalid shared
 options, cannot initialize the clients, is canceled before observation,
@@ -480,8 +490,9 @@ observation. An invalid kubeconfig or context, missing or invalid namespace
 name, negative expected count, invalid shared option, conflicting output
 path or filter that matches no checks leaves existing files untouched.
 An excluded profile needs no namespace.
-The PlacementDecision profile only lists referenced ClusterProfiles when
-the reference resolution check runs.
+Only the availability and namespace scope checks request API resource
+discovery. Only the reference resolution check lists ClusterProfiles
+referenced by PlacementDecisions.
 
 ### Interpreting Results
 

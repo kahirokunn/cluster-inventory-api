@@ -481,6 +481,26 @@ func connect(ctx context.Context, o Options) (Options, error) {
 	return o, nil
 }
 
+// Injected clientsets may initialize clients lazily, without a context.
+// Bound only the lookup. The request itself takes a context and may return
+// useful evidence even if cancellation arrives as it completes.
+func clientFor[T any](ctx context.Context, get func() T) (T, error) {
+	client, err := awaitClientCall(ctx, func() (T, error) { return get(), nil })
+	if err == nil {
+		err = ctx.Err()
+	}
+	if cause := observationContextError(ctx, err); cause != nil {
+		return client, cause
+	}
+	if err != nil {
+		return client, err
+	}
+	if invalidClient(client) {
+		return client, errors.New("clientset returned an invalid client")
+	}
+	return client, nil
+}
+
 // Callers cannot recover across a goroutine boundary. Always notify the waiter,
 // including on runtime.Goexit, without copying panic payloads into reports.
 func runClientCall[T any](call func() (T, error), deliver func(T, error)) {

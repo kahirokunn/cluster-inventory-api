@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -32,7 +33,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/discovery"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
+	inventoryclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/typed/apis/v1alpha2"
 )
 
 const excludedByFilter = "Excluded by test filter"
@@ -199,15 +202,31 @@ func serverVersion(ctx context.Context, d discovery.DiscoveryInterface) (*versio
 	return awaitClientCall(ctx, d.ServerVersion)
 }
 
-func serverResources(ctx context.Context, d discovery.DiscoveryInterface) (*metav1.APIResourceList, error) {
-	if client, ok := d.(*discovery.DiscoveryClient); ok {
-		resources := &metav1.APIResourceList{GroupVersion: cp.GroupVersion.String()}
-		err := client.RESTClient().Get().AbsPath("/apis/" + cp.GroupVersion.String()).Do(ctx).Into(resources)
-		return resources, err
+func discoverResource(ctx context.Context, o Options, checks map[string]bool, r servedResource) discovered {
+	if !checks[r.availabilityCheck] && !checks[r.namespacedCheck] {
+		return discovered{}
 	}
-	return awaitClientCall(ctx, func() (*metav1.APIResourceList, error) {
-		return d.ServerResourcesForGroupVersion(cp.GroupVersion.String())
+	d, err := clientFor(ctx, o.Kubernetes.Discovery)
+	if err != nil {
+		return discovered{apiError: err}
+	}
+	var resources *metav1.APIResourceList
+	if client, ok := d.(*discovery.DiscoveryClient); ok {
+		resources = &metav1.APIResourceList{GroupVersion: cp.GroupVersion.String()}
+		err = client.RESTClient().Get().AbsPath("/apis/" + cp.GroupVersion.String()).Do(ctx).Into(resources)
+	} else {
+		resources, err = awaitClientCall(ctx, func() (*metav1.APIResourceList, error) {
+			return d.ServerResourcesForGroupVersion(cp.GroupVersion.String())
+		})
+	}
+	// net/http can return the caller's cancellation cause. A NotFound
+	// in that cause is unrelated to discovery. An independent 404 in
+	// the same error still proves that the API is missing.
+	missing := anyRequestError(err, context.Cause(ctx), func(e error) bool {
+		_, status := e.(apierrors.APIStatus)
+		return status && apierrors.IsNotFound(e)
 	})
+	return discovered{resources: resources, apiError: err, groupNotFound: missing}
 }
 
 // Run observes one profile. On invalid selection or shared options it
@@ -240,7 +259,13 @@ func Run(ctx context.Context, options Options) (ConformanceReport, error) {
 					err = p.validateRunEnvironment(o)
 				}
 			}
-			return run(ctx, o, p, err)
+			report, runErr := p.run(ctx, o, err)
+			// Preserve explicit profile validation diagnostics, but never
+			// write a result for an interrupted or failed client setup.
+			if !p.started && (err == nil || ctx.Err() != nil) {
+				report.Profiles[0].Name, report.Profiles[0].API = "", ""
+			}
+			return report, runErr
 		}
 	}
 	// Keep legacy check outcomes without allowing invalid inputs to replace a report.
@@ -249,7 +274,8 @@ func Run(ctx context.Context, options Options) (ConformanceReport, error) {
 		diagnostic = selected[0]
 	}
 	diagnostic.name, diagnostic.api = "", ""
-	return run(ctx, o, profileRun{profile: diagnostic}, err)
+	p := profileRun{profile: diagnostic}
+	return p.run(ctx, o, err)
 }
 
 // Use the requested catalog if the selectors identify a single known profile,
@@ -269,7 +295,8 @@ func diagnosticProfile(o Options) profile {
 
 type profileRun struct {
 	profile
-	checks map[string]bool
+	checks  map[string]bool
+	started bool // The first discovery call has been attempted.
 }
 
 func (p profileRun) validateRunEnvironment(o Options) error {
@@ -337,11 +364,6 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Cancellation before observation is a setup failure even with injected
-	// clients. Once observation starts, keep diagnostics for every profile.
-	if err := observationContextError(ctx, ctx.Err()); err != nil {
-		return nil, err
-	}
 	reports := make([]ConformanceReport, 0, len(runs))
 	errs := make([]error, 0, len(runs))
 	for _, p := range runs {
@@ -351,7 +373,12 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 				return !slices.Contains(p.features, f)
 			})
 		}
-		report, err := run(ctx, opts, p, nil)
+		report, err := p.run(ctx, opts, nil)
+		// The deadline can expire while building the first report.
+		// Once any observation starts, keep diagnostics for all profiles.
+		if !p.started && len(reports) == 0 {
+			return nil, err
+		}
 		reports = append(reports, report)
 		if err != nil {
 			if len(selected) > 1 {
@@ -367,11 +394,18 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 }
 
 // run observes one profile; invalid is a setup error already found in the options.
-func run(ctx context.Context, o Options, p profileRun, invalid error) (ConformanceReport, error) {
+func (p *profileRun) run(ctx context.Context, o Options, invalid error) (ConformanceReport, error) {
 	report := newReport(o, p.profile)
+	var versionErr error
 	abort := func(err error) (ConformanceReport, error) {
 		report.Errors = append(report.Errors, err.Error())
+		if versionErr != nil {
+			err = errors.Join(versionErr, err)
+		}
 		finish(&report)
+		if report.Result == Failure {
+			err = errors.Join(err, fmt.Errorf("conformance result: %s", report.Result))
+		}
 		return report, err
 	}
 	fillAll := func(state Outcome, message string) {
@@ -395,19 +429,35 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 		fillAll(Skipped, excludedByFilter)
 		return abort(errors.New("no checks selected"))
 	}
+	d, err := clientFor(ctx, o.Kubernetes.Discovery)
+	if err != nil {
+		return failSetup(err)
+	}
+	p.started = true
+	info, err := serverVersion(ctx, d)
+	if err == nil {
+		if info == nil || strings.TrimSpace(info.GitVersion) == "" {
+			err = errors.New("missing gitVersion in /version response")
+		} else {
+			report.Environment.KubernetesVersion = info.GitVersion
+		}
+	}
+	if cause := observationContextError(ctx, err); cause != nil {
+		if ctx.Err() != nil && errors.Is(cause, ctx.Err()) {
+			return failSetup(cause)
+		}
+		err = cause
+	}
+	// Submissions require the server version. Keep a failed lookup even
+	// when a later observation also fails, but finish any remaining checks.
+	if err != nil && o.RunMode == Submission {
+		versionErr = fmt.Errorf("read Kubernetes version: %w", err)
+		report.Errors = append(report.Errors, versionErr.Error())
+	} else if err != nil {
+		slog.WarnContext(ctx, "Kubernetes version unavailable during development run", "profile", p.name, "error", err)
+	}
 	if err := observationContextError(ctx, ctx.Err()); err != nil {
 		return failSetup(err)
-	}
-	d := o.Kubernetes.Discovery()
-	info, versionErr := serverVersion(ctx, d)
-	if versionErr == nil && info != nil {
-		report.Environment.KubernetesVersion = info.GitVersion
-	}
-	if err := ctx.Err(); err != nil {
-		return failSetup(err)
-	}
-	if cause := observationContextError(ctx, versionErr); cause != nil {
-		versionErr = cause
 	}
 	check, err := p.observe(ctx, o, &report, p.checks)
 	if check == nil {
@@ -425,10 +475,11 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 	}
 	finish(&report)
 	if o.RunMode == Submission {
-		// The server version is required only for submission. A timeout on
-		// this request alone does not invalidate the other observations.
 		if versionErr != nil {
-			return abort(fmt.Errorf("read Kubernetes version: %w", versionErr))
+			if result := report.Profiles[0].Result; result != Success {
+				return report, errors.Join(versionErr, fmt.Errorf("conformance result: %s", result))
+			}
+			return report, versionErr
 		}
 		if err := ValidateReport(report, true); err != nil {
 			return abort(err)
@@ -506,14 +557,43 @@ func rateLimitExceedsDeadline(ctx context.Context, err error) bool {
 // readNamespace fails setup when a selected namespace is missing. Forbidden is
 // tolerated because observing the objects in it does not need namespace access.
 func readNamespace(ctx context.Context, o Options, role, namespace string) error {
-	if _, err := o.Kubernetes.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{}); err != nil &&
-		!apierrors.IsForbidden(err) {
+	namespaces, err := clientFor(ctx, func() coreclient.NamespaceInterface {
+		core := o.Kubernetes.CoreV1()
+		if invalidClient(core) {
+			return nil
+		}
+		return core.Namespaces()
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := namespaces.Get(ctx, namespace, metav1.GetOptions{}); err != nil {
 		if cause := observationContextError(ctx, err); cause != nil {
 			err = cause
+		} else if apierrors.IsForbidden(err) {
+			return nil
 		}
 		return fmt.Errorf("read %s namespace %q: %w", role, namespace, err)
 	}
-	return nil
+	return observationContextError(ctx, ctx.Err())
+}
+
+func listClusterProfiles(ctx context.Context, o Options, namespace string) (*cp.ClusterProfileList, error) {
+	profiles, err := clientFor(ctx, func() inventoryclient.ClusterProfileInterface {
+		api := o.ClusterInventory.ApisV1alpha2()
+		if invalidClient(api) {
+			return nil
+		}
+		return api.ClusterProfiles(namespace)
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, err := profiles.List(ctx, metav1.ListOptions{})
+	if list == nil && err == nil {
+		return nil, errors.New("ClusterProfile client returned a nil list")
+	}
+	return list, err
 }
 
 func observeClusterProfiles(
@@ -526,12 +606,12 @@ func observeClusterProfiles(
 		return nil, err
 	}
 	s := snapshot{expected: o.ExpectedClusters}
-	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
-	if s.apiError != nil {
-		s.profileError = s.apiError
-	} else if len(checks) != 1 || !checks[CheckNamespaced] {
+	s.discovered = discoverResource(ctx, o, checks, clusterProfileResource)
+	s.profileError = s.apiError
+	needsList := len(checks) != 1 || !checks[CheckNamespaced]
+	if s.apiError == nil && needsList {
 		var list *cp.ClusterProfileList
-		list, s.profileError = o.ClusterInventory.ApisV1alpha2().ClusterProfiles(o.Namespace).List(ctx, metav1.ListOptions{})
+		list, s.profileError = listClusterProfiles(ctx, o, o.Namespace)
 		if s.profileError == nil {
 			s.profiles = list.Items
 		}
