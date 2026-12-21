@@ -27,6 +27,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 )
 
@@ -293,7 +294,9 @@ func listReferencedProfiles(
 	namespaces := []string{}
 	for _, d := range decisions {
 		for _, e := range d.Decisions {
-			namespaces = append(namespaces, profileRef(d, e).Namespace)
+			if ref := profileRef(d, e); validProfileRef(ref) {
+				namespaces = append(namespaces, ref.Namespace)
+			}
 		}
 	}
 	slices.Sort(namespaces)
@@ -318,6 +321,16 @@ func profileRef(d cp.PlacementDecision, e cp.ClusterDecision) types.NamespacedNa
 		namespace = d.Namespace
 	}
 	return types.NamespacedName{Namespace: namespace, Name: e.ClusterProfileRef.Name}
+}
+
+// v1alpha1 allowed references that cannot name a Kubernetes object.
+// Check the effective namespace after applying the decision's default.
+func validProfileRef(ref types.NamespacedName) bool {
+	return len(validation.IsDNS1123Label(ref.Namespace)) == 0 && len(validation.IsDNS1123Subdomain(ref.Name)) == 0
+}
+
+func invalidRefDescription(ref types.NamespacedName) string {
+	return fmt.Sprintf("an invalid target (namespace %q, name %q)", ref.Namespace, ref.Name)
 }
 
 func sliceName(d cp.PlacementDecision) string {
@@ -364,7 +377,7 @@ func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	case CheckReferenceResolution:
 		return checkReferences(req, s)
 	case CheckReferenceUniqueness:
-		return checkUniqueReferences(req, s.groups)
+		return checkUniqueReferences(req, s)
 	case CheckDecisionKeyCorrelation:
 		return checkDecisionKeys(req, s)
 	case CheckDecisionIndexOrdering:
@@ -389,45 +402,90 @@ func (s decisionSnapshot) sliceSource(d cp.PlacementDecision) string {
 }
 
 func checkReferences(req Requirement, s decisionSnapshot) TestResult {
-	missing := []string{}
+	var messages []string
+	state := Passed
 	for _, d := range s.decisions {
+		var missing, unavailable []string
 		for _, e := range d.Decisions {
 			ref := profileRef(d, e)
-			if _, unlisted := s.profileErrors[ref.Namespace]; !unlisted && !s.profiles[ref] {
-				missing = append(missing, sliceName(d)+" references "+ref.String())
+			if !validProfileRef(ref) {
+				missing = append(missing, invalidRefDescription(ref))
+			} else if s.profileErrors[ref.Namespace] != nil {
+				unavailable = append(unavailable, ref.Namespace)
+			} else if !s.profiles[ref] {
+				missing = append(missing, ref.String())
 			}
 		}
-	}
-	if len(missing) > 0 {
-		slices.Sort(missing)
-		return outcome(req, Failed, "No such ClusterProfile: "+strings.Join(slices.Compact(missing), ", "))
+		if len(missing) == 0 && len(unavailable) == 0 {
+			continue
+		}
+		// Attribute the failed lookups once per slice and report each
+		// namespace's API error once below, even for shared references.
+		message := s.sliceSource(d)
+		if len(missing) > 0 {
+			slices.Sort(missing)
+			message = "No such ClusterProfile: " + message + " references " + strings.Join(slices.Compact(missing), ", ")
+			state = Failed
+		}
+		if len(unavailable) > 0 {
+			slices.Sort(unavailable)
+			message += " (unverified references in " + strings.Join(slices.Compact(unavailable), ", ") + ")"
+		}
+		messages = append(messages, message)
 	}
 	if len(s.profileErrors) > 0 {
-		reasons := []string{}
+		reasons := make([]string, 0, len(s.profileErrors))
 		for _, namespace := range slices.Sorted(maps.Keys(s.profileErrors)) {
 			reasons = append(reasons, namespace+": "+s.profileErrors[namespace].Error())
 		}
-		return outcome(req, Unknown, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
+		messages = append(messages, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
+		if state != Failed {
+			state = Unknown
+		}
 	}
-	return outcome(req, Passed, "")
+	return outcome(req, state, strings.Join(messages, "; "))
 }
 
-func checkUniqueReferences(req Requirement, groups []decisionGroup) TestResult {
+func checkUniqueReferences(req Requirement, s decisionSnapshot) TestResult {
 	duplicates := []string{}
-	for _, g := range groups {
-		listedIn := map[types.NamespacedName]string{}
-		for _, d := range g.slices {
+	for _, g := range s.groups {
+		// Store the first index for each target. Only duplicates need
+		// source lists, and publisher names appear once per affected slice.
+		first := map[types.NamespacedName]int{}
+		repeated := map[string][]string{}
+		var publishers []string
+		involved := map[int]bool{}
+		for i, d := range g.slices {
 			for _, e := range d.Decisions {
 				ref := profileRef(d, e)
-				if first, ok := listedIn[ref]; ok {
-					duplicates = append(
-						duplicates,
-						fmt.Sprintf("%s lists %s more than once (%s, %s)", g.name(), ref, first, sliceName(d)),
-					)
+				prev, seen := first[ref]
+				if !seen {
+					first[ref] = i
 					continue
 				}
-				listedIn[ref] = sliceName(d)
+				involved[prev], involved[i] = true, true
+				target := ref.String()
+				if !validProfileRef(ref) {
+					target = invalidRefDescription(ref)
+				}
+				if repeated[target] == nil {
+					repeated[target] = []string{sliceName(g.slices[prev])}
+				}
+				repeated[target] = append(repeated[target], sliceName(d))
 			}
+		}
+		for _, target := range slices.Sorted(maps.Keys(repeated)) {
+			sources := strings.Join(slices.Compact(repeated[target]), ", ")
+			duplicates = append(duplicates, fmt.Sprintf("%s lists %s more than once (%s)", g.name(), target, sources))
+		}
+		for _, i := range slices.Sorted(maps.Keys(involved)) {
+			d := g.slices[i]
+			if source := s.sliceSource(d); source != sliceName(d) {
+				publishers = append(publishers, source)
+			}
+		}
+		if len(publishers) != 0 {
+			duplicates = append(duplicates, "Other publishers: "+strings.Join(publishers, ", "))
 		}
 	}
 	if len(duplicates) > 0 {

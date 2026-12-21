@@ -114,9 +114,14 @@ as the scheduler published them.
 | Decision key correlation | Published keys and indexes | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
 
+An invalid ClusterProfile name or namespace fails the reference check
+without a lookup. If the suite cannot list ClusterProfiles in one namespace,
+the result is `unknown` unless it also finds an invalid or missing target.
+In that case the check fails and reports both problems.
+
 The suite lists decisions and referenced ClusterProfiles separately. Changes
 between those reads can look like missing references. Use stable test data.
-Each referenced namespace requires a separate list request, so large runs
+Each namespace with valid references needs a list request, so large runs
 may need a longer `--timeout`.
 
 An empty `decisions: []` is a valid scheduling result. It has no missing or

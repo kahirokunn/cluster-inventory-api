@@ -164,6 +164,7 @@ func TestUnitSchedulerSelectsWholeDecisionRevision(t *testing.T) {
 		{"other scheduler in selected revision", testOther, 1, "b", CheckDecisionKeyCorrelation, Passed},
 		{"unnamed middle slice", "", 1, "b", CheckSchedulerNamePresence, NotSupported},
 		{"unnamed last slice", "", 2, "missing", CheckReferenceResolution, Failed},
+		{"other scheduler missing reference", testOther, 2, "missing", CheckReferenceResolution, Failed},
 		{"another scheduler name", testOther, 2, "a", CheckReferenceUniqueness, Failed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,6 +183,9 @@ func TestUnitSchedulerSelectsWholeDecisionRevision(t *testing.T) {
 				t.Fatalf("unexpected observed slices: %+v", got)
 			}
 			if tc.scheduler == testOther {
+				if tc.want == Failed && !strings.Contains(findResult(t, r, tc.check).Message, testOther) {
+					t.Error("reference failure omitted the other scheduler")
+				}
 				got := findResult(t, r, CheckSchedulerNamePresence)
 				if got.Outcome != Passed || !strings.Contains(got.Message, testOther) ||
 					!strings.Contains(got.Message, parts[tc.index].Name) {
@@ -189,6 +193,69 @@ func TestUnitSchedulerSelectsWholeDecisionRevision(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnitReferenceDiagnosticsNameEachSchedulerOncePerSlice(t *testing.T) {
+	other := decisionSlice(1, "a", "a", "absent", "missing")
+	other.SchedulerName = testOther
+	o, _, _ := decisionOptions(t, decisionSlice(0, "a"), other)
+	r, _ := Run(t.Context(), o)
+	for _, id := range []string{CheckReferenceResolution, CheckReferenceUniqueness} {
+		msg := findResult(t, r, id).Message
+		if !strings.Contains(msg, other.Name) || strings.Count(msg, testOther) != 1 {
+			t.Errorf("%s should identify the other scheduler once: %s", id, msg)
+		}
+	}
+}
+
+func TestUnitInvalidReferenceFailsEvenWhenListingIsDenied(t *testing.T) {
+	first, other := decisionSlice(0, "a"), decisionSlice(1, "b", "BAD", "", "BAD")
+	other.SchedulerName = ""
+	other.Decisions[0].ClusterProfileRef.Namespace = "bad/ns"
+	other.Decisions[3].ClusterProfileRef.Namespace = testOther
+	o, _, c := decisionOptions(t, first, other)
+	denyProfileList(c)
+	r, _ := Run(t.Context(), o)
+	got := findResult(t, r, CheckReferenceResolution)
+	if got.Outcome != Failed || r.Result != Failure {
+		t.Fatalf("invalid references must fail: %+v, result=%s", got, r.Result)
+	}
+	for _, want := range []string{other.Name, "bad/ns", "BAD", `name ""`, "denied"} {
+		if !strings.Contains(got.Message, want) {
+			t.Errorf("missing %q in %s", want, got.Message)
+		}
+	}
+	for _, a := range c.Actions() {
+		if a.GetResource().Resource == testProfileResource && a.GetNamespace() != testInventory {
+			t.Errorf("listed namespace %q for an invalid reference", a.GetNamespace())
+		}
+	}
+}
+
+func TestUnitReferenceListFailureIdentifiesAffectedSlice(t *testing.T) {
+	other := decisionSlice(1, "a", "b")
+	other.SchedulerName = testOther
+	o, _, c := decisionOptions(t, decisionSlice(0), other)
+	o.RunMode, o.TestFilter = Development, CheckReferenceResolution
+	denyProfileList(c)
+	r, _ := Run(t.Context(), o)
+	got := findResult(t, r, CheckReferenceResolution)
+	if got.Outcome != Unknown || !strings.Contains(got.Message, "denied") ||
+		!strings.Contains(got.Message, testInventory) || strings.Contains(got.Message, "app-0") ||
+		strings.Count(got.Message, other.Name) != 1 || strings.Count(got.Message, testOther) != 1 {
+		t.Fatalf("list error must identify only the affected slice and publisher: %+v", got)
+	}
+}
+
+func TestUnitDuplicateReferencesIdentifyTheirOwnSlices(t *testing.T) {
+	o, _, _ := decisionOptions(t,
+		decisionSlice(0, "a"), decisionSlice(1, "a"), decisionSlice(2, "b"), decisionSlice(3, "b"))
+	r, _ := Run(t.Context(), o)
+	message := findResult(t, r, CheckReferenceUniqueness).Message
+	if !strings.Contains(message, "inventory/a more than once (decisions/app-0, decisions/app-1)") ||
+		!strings.Contains(message, "inventory/b more than once (decisions/app-2, decisions/app-3)") {
+		t.Fatalf("lost which slices duplicate each profile: %s", message)
 	}
 }
 
