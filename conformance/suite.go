@@ -242,9 +242,11 @@ func awaitDiscovery[T any](ctx context.Context, observe func() (T, error)) (T, e
 
 func serverVersion(ctx context.Context, d discovery.DiscoveryInterface) (*version.Info, error) {
 	if client, ok := d.(*discovery.DiscoveryClient); ok {
-		body, err := client.RESTClient().Get().AbsPath("/version").Do(ctx).Raw()
+		response := client.RESTClient().Get().AbsPath("/version").Do(ctx)
+		body, err := response.Raw()
 		if err != nil {
-			return nil, err
+			// Error decodes the server's Status message, which Raw omits.
+			return nil, response.Error()
 		}
 		var info version.Info
 		if err := json.Unmarshal(body, &info); err != nil {
@@ -280,6 +282,8 @@ func Run(ctx context.Context, options Options) (ConformanceReport, error) {
 		var runs []profileRun
 		runs, err = selectChecks(o, selected)
 		if err == nil {
+			ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+			defer cancel()
 			p := runs[0]
 			if len(p.checks) > 0 {
 				err = p.validateEnvironment(p.environment(o))
@@ -365,6 +369,8 @@ func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
 			return nil, fmt.Errorf("%s: %w", p.name, err)
 		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
 	// Resolve the connection once. A bad kubeconfig or context must not
 	// produce writable reports. Preserve diagnostics for a canceled run.
 	if ctx.Err() == nil {
@@ -429,8 +435,6 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 	if err := ctx.Err(); err != nil {
 		return failSetup(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
-	defer cancel()
 	o, err := connect(o)
 	if err != nil {
 		// Shared connection errors must not produce a writable Run report.
@@ -438,14 +442,18 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 		return failSetup(err)
 	}
 	d := o.Kubernetes.Discovery()
-	if info, verr := serverVersion(ctx, d); verr == nil && info != nil {
+	info, versionErr := serverVersion(ctx, d)
+	if versionErr == nil && info != nil {
 		report.Environment.KubernetesVersion = info.GitVersion
 	}
-	if err = ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return failSetup(err)
 	}
+	if cause := observationContextError(ctx, versionErr); cause != nil {
+		versionErr = cause
+	}
 	check, err := p.observe(ctx, o, &report, p.checks)
-	if err != nil {
+	if check == nil {
 		return failSetup(err)
 	}
 	for _, req := range p.catalog {
@@ -455,8 +463,16 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 		}
 		report.Profiles[0].Tests = append(report.Profiles[0].Tests, result)
 	}
+	if err != nil {
+		return abort(err)
+	}
 	finish(&report)
 	if o.RunMode == Submission {
+		// The server version is required only for submission. A timeout on
+		// this request alone does not invalidate the other observations.
+		if versionErr != nil {
+			return abort(fmt.Errorf("read Kubernetes version: %w", versionErr))
+		}
 		if err := ValidateReport(report, true); err != nil {
 			return abort(err)
 		}
@@ -467,11 +483,77 @@ func run(ctx context.Context, o Options, p profileRun, invalid error) (Conforman
 	return report, nil
 }
 
+// An injected client may time out or cancel a request before the shared
+// deadline. Keep that cause available to callers as well as in check results.
+func observationContextError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	// A request can time out independently of a caller's cancellation.
+	if !errors.Is(err, context.DeadlineExceeded) &&
+		(anyRequestError(err, context.Cause(ctx), requestTimedOut) || rateLimitExceedsDeadline(ctx, err)) {
+		err = fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
+	}
+	// net/http can return the caller's cancellation cause instead of
+	// ctx.Err(). Preserve the completed request, cancellation and cause.
+	if stopped := ctx.Err(); stopped != nil {
+		if !errors.Is(err, stopped) {
+			err = errors.Join(err, stopped)
+		}
+		if cause := context.Cause(ctx); !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
+func requestTimedOut(err error) bool {
+	if _, ok := err.(apierrors.APIStatus); ok {
+		return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err)
+	}
+	timeout, ok := err.(interface{ Timeout() bool })
+	return ok && timeout.Timeout()
+}
+
+// A request can wrap or join multiple failures. Looking at only the
+// first status or the outermost Timeout method can hide a later cause.
+// Ignore the caller's cancellation cause and wrappers that forward it
+// (such as url.Error.Timeout), but still visit independent sibling errors.
+func anyRequestError(err, cancelCause error, match func(error) bool) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if match(err) && !errors.Is(cancelCause, err) && !errors.Is(err, cancelCause) {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), func(child error) bool {
+				return anyRequestError(child, cancelCause, match)
+			})
+		}
+	}
+	return false
+}
+
+func rateLimitExceedsDeadline(ctx context.Context, err error) bool {
+	// client-go wraps an untyped x/time/rate error when even the next
+	// token would arrive too late. The context is still live at this point.
+	_, bounded := ctx.Deadline()
+	return bounded && anyRequestError(err, context.Cause(ctx), func(e error) bool {
+		return e.Error() == "rate: Wait(n=1) would exceed context deadline"
+	})
+}
+
 // readNamespace fails setup when a selected namespace is missing. Forbidden is
 // tolerated because observing the objects in it does not need namespace access.
 func readNamespace(ctx context.Context, o Options, role, namespace string) error {
 	if _, err := o.Kubernetes.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{}); err != nil &&
 		!apierrors.IsForbidden(err) {
+		if cause := observationContextError(ctx, err); cause != nil {
+			err = cause
+		}
 		return fmt.Errorf("read %s namespace %q: %w", role, namespace, err)
 	}
 	return nil
@@ -504,7 +586,7 @@ func observeClusterProfiles(
 	for _, p := range s.profiles {
 		r.Environment.ObservedProfiles = append(r.Environment.ObservedProfiles, referenceTo(p.ObjectMeta))
 	}
-	return func(req Requirement) TestResult { return check(req, s) }, nil
+	return func(req Requirement) TestResult { return check(req, s) }, observationContextError(ctx, s.profileError)
 }
 
 func finish(r *ConformanceReport) {
@@ -522,7 +604,10 @@ func RunConformance(t *testing.T, options Options) {
 	ctx := context.Background()
 	if deadline, ok := t.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
+		// The test runner stops the process at its deadline. Leave a tenth
+		// of the remaining time (up to one second) for writing the reports.
+		reserve := min(time.Second, max(0, time.Until(deadline)/10))
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
 		defer cancel()
 	}
 	reports, err := RunAll(ctx, o)

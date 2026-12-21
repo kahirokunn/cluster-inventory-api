@@ -114,15 +114,18 @@ as the scheduler published them.
 | Decision key correlation | Published keys and indexes | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
 
-An invalid ClusterProfile name or namespace fails the reference check
-without a lookup. If the suite cannot list ClusterProfiles in one namespace,
-the result is `unknown` unless it also finds an invalid or missing target.
-In that case the check fails and reports both problems.
+A reference with an invalid ClusterProfile name or namespace fails resolution
+without a lookup. If a list request fails, the suite still checks other
+namespaces while the shared timeout allows. A confirmed invalid or missing
+reference fails the check even if other references remain unverified.
 
 The suite lists decisions and referenced ClusterProfiles separately. Changes
 between those reads can look like missing references. Use stable test data.
 Each namespace with valid references needs a list request, so large runs
-may need a longer `--timeout`.
+may need a longer `--timeout`. This budget covers all selected profiles.
+Allow extra time in the Go test timeout for report output. For example,
+use `go test -timeout 3m` with `-args --timeout 2m`. The runner reserves
+10% of the remaining Go test time, up to one second, for writing reports.
 
 An empty `decisions: []` is a valid scheduling result. It has no missing or
 duplicate references. If there are no PlacementDecision objects at all,
@@ -282,13 +285,13 @@ one revision still fail.
 | `--namespace` | Inventory namespace, required when the ClusterProfile profile runs |
 | `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
-| `--decision-namespace` | Namespace a scheduler publishes PlacementDecisions to; required when that profile is selected |
+| `--decision-namespace` | Namespace where the scheduler publishes PlacementDecisions, required when that profile runs |
 | `--scheduler-name` | Select revisions containing a matching slice, including all slices with that key and revision. Empty or omitted selects all schedulers. |
 | `--apis`, `--profiles` | API/profile selection: `ClusterProfile`, `PlacementDecision` and `CLUSTERPROFILE-PRODUCER`, `PLACEMENTDECISION-PRODUCER`; defaults to the ClusterProfile producer |
 | `--supported-features` | Comma-separated Optional capabilities claimed by the implementation |
 | `--test-filter` | Development-only label expression using check IDs, API/profile names, Required, Optional, or features |
 | `--run-mode` | `development` (default) or `submission` |
-| `--timeout` | API observation deadline; defaults to 30 seconds |
+| `--timeout` | Shared deadline for all selected API observations, 30 seconds by default |
 | `--report-dir` | Output directory; defaults to the working directory |
 | `--report-format` | `html`, `yaml`, or both; defaults to `html` |
 | `--report-output` | `single` (default) or `per-api`; more than one selected profile requires `per-api` |
@@ -350,6 +353,13 @@ returns a typed report and an error without invoking Go test failure handlers;
 `RunAll(ctx, options)` does the same for several selected profiles and returns one
 report per matching profile. In Go, nil and empty `Options.APIs` and
 `Options.Profiles` slices both mean that selector is unset.
+
+If observation stops early, use `errors.Is(err, context.Canceled)` or
+`errors.Is(err, context.DeadlineExceeded)` to distinguish cancellation from a
+timeout. The report retains completed checks. In a multi-profile run, the
+error identifies the affected profiles. The shared deadline includes
+`/version`. A version request that fails while time remains allows development
+checks to proceed. Exhausting the run deadline stops further requests.
 
 If `Run` receives invalid selectors, multiple profiles or invalid shared
 options, cannot initialize the clients or matches no checks, it returns

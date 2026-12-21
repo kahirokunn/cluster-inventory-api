@@ -198,6 +198,8 @@ type decisionSnapshot struct {
 	// profiles are the ClusterProfiles in every namespace a reference points to.
 	profiles      map[types.NamespacedName]bool
 	profileErrors map[string]error
+	// Namespaces not attempted after the shared context ended.
+	unlisted map[string]bool
 }
 
 func observePlacementDecisions(
@@ -226,13 +228,14 @@ func observePlacementDecisions(
 			s.groups = groupDecisions(s.decisions)
 		}
 	}
-	if checks[CheckReferenceResolution] {
-		s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
+	interruption := observationContextError(ctx, s.listError)
+	if s.listError == nil && checks[CheckReferenceResolution] {
+		interruption = s.listReferencedProfiles(ctx, o)
 	}
 	for _, d := range s.decisions {
 		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
 	}
-	return func(req Requirement) TestResult { return checkDecisions(req, s) }, nil
+	return func(req Requirement) TestResult { return checkDecisions(req, s) }, interruption
 }
 
 // A group is identified by a decision key or name base within a namespace and revision.
@@ -289,13 +292,10 @@ func groupDecisions(decisions []cp.PlacementDecision) []decisionGroup {
 
 // listReferencedProfiles lists ClusterProfiles once per referenced namespace,
 // which may lie outside the decision namespace.
-func listReferencedProfiles(
-	ctx context.Context,
-	o Options,
-	decisions []cp.PlacementDecision,
-) (map[types.NamespacedName]bool, map[string]error) {
+func (s *decisionSnapshot) listReferencedProfiles(ctx context.Context, o Options) error {
+	var interruptions []error
 	namespaces := []string{}
-	for _, d := range decisions {
+	for _, d := range s.decisions {
 		for _, e := range d.Decisions {
 			if ref := profileRef(d, e); validProfileRef(ref) {
 				namespaces = append(namespaces, ref.Namespace)
@@ -303,18 +303,35 @@ func listReferencedProfiles(
 		}
 	}
 	slices.Sort(namespaces)
-	profiles, errs := map[types.NamespacedName]bool{}, map[string]error{}
+	s.profiles = map[types.NamespacedName]bool{}
+	s.profileErrors = map[string]error{}
+	s.unlisted = map[string]bool{}
 	for _, namespace := range slices.Compact(namespaces) {
+		// An injected client may use a shorter deadline for a single list.
+		// Only the shared context can stop lookups in other namespaces.
+		if ctx.Err() != nil {
+			s.unlisted[namespace] = true
+			continue
+		}
 		list, err := o.ClusterInventory.ApisV1alpha2().ClusterProfiles(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			errs[namespace] = err
+			s.profileErrors[namespace] = err
+			// A later cancellation belongs to the request it interrupts.
+			if cause := observationContextError(ctx, err); cause != nil {
+				interruptions = append(interruptions,
+					fmt.Errorf("list referenced ClusterProfiles in namespace %q: %w", namespace, cause))
+			}
 			continue
 		}
 		for _, p := range list.Items {
-			profiles[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = true
+			s.profiles[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = true
 		}
 	}
-	return profiles, errs
+	if n := len(s.unlisted); n > 0 {
+		cause := observationContextError(ctx, ctx.Err())
+		interruptions = append(interruptions, fmt.Errorf("skipped %d reference namespaces: %w", n, cause))
+	}
+	return errors.Join(interruptions...)
 }
 
 // profileRef resolves a reference; an empty namespace means the decision's own.
@@ -415,7 +432,7 @@ func checkReferences(req Requirement, s decisionSnapshot) TestResult {
 				missing = append(missing, invalidRefDescription(ref))
 			} else if s.profileErrors[ref.Namespace] != nil {
 				unavailable = append(unavailable, ref.Namespace)
-			} else if !s.profiles[ref] {
+			} else if !s.unlisted[ref.Namespace] && !s.profiles[ref] {
 				missing = append(missing, ref.String())
 			}
 		}
@@ -442,6 +459,12 @@ func checkReferences(req Requirement, s decisionSnapshot) TestResult {
 			reasons = append(reasons, namespace+": "+s.profileErrors[namespace].Error())
 		}
 		messages = append(messages, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
+		if state != Failed {
+			state = Unknown
+		}
+	}
+	if n := len(s.unlisted); n > 0 {
+		messages = append(messages, fmt.Sprintf("Skipped %d reference namespaces after interruption", n))
 		if state != Failed {
 			state = Unknown
 		}
