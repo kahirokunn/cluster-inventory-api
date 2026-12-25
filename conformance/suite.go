@@ -20,8 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -30,13 +30,12 @@ import (
 	ginkgotypes "github.com/onsi/ginkgo/v2/types"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/discovery"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
-	cpclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned"
+	inventoryclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/typed/apis/v1alpha2"
 )
 
 const excludedByFilter = "Excluded by test filter"
@@ -63,14 +62,21 @@ func defaults(o Options) Options {
 	return o
 }
 
+func validateNamespaceName(name string) error {
+	if problems := validation.IsDNS1123Label(name); len(problems) > 0 {
+		return fmt.Errorf("invalid namespace %q: %s", name, strings.Join(problems, ", "))
+	}
+	return nil
+}
+
 func validateInventory(namespace string, expectedClusters int) error {
-	if namespace == "" {
+	if strings.TrimSpace(namespace) == "" {
 		return errors.New("namespace is required: select an inventory managed by the implementation")
 	}
 	if expectedClusters < 0 {
 		return errors.New("expected-clusters must not be negative")
 	}
-	return nil
+	return validateNamespaceName(namespace)
 }
 
 func validateRunMode(mode string) error {
@@ -107,12 +113,12 @@ func selectProfiles(o Options) ([]profile, error) {
 }
 
 func validateOptions(o Options, selected []profile) error {
-	allowed := []string{}
+	allowed := make([]string, 0, len(selected))
 	for _, p := range selected {
-		if err := p.validateEnvironment(p.environment(o)); err != nil {
-			return err
-		}
 		allowed = append(allowed, p.features...)
+	}
+	if err := validateConnectionOptions(o); err != nil {
+		return err
 	}
 	if o.Timeout <= 0 {
 		return errors.New("timeout must be positive")
@@ -121,16 +127,20 @@ func validateOptions(o Options, selected []profile) error {
 		return err
 	}
 	if err := validateFeatures(o.SupportedFeatures, allowed); err != nil {
-		return err
+		names := make([]string, 0, len(selected))
+		for _, p := range selected {
+			names = append(names, p.name)
+		}
+		return fmt.Errorf("selected profiles %s: %w", strings.Join(names, ", "), err)
 	}
 	if err := validateFormats(o.ReportFormats); err != nil {
 		return err
 	}
-	if len(selected) > 1 && !o.ReportPerAPI {
-		return errors.New("each profile has its own report; select one profile or use report-output per-api")
-	}
-	if o.RunMode == Submission && o.TestFilter != "" {
-		return errors.New("submission runs cannot filter checks; select APIs, profiles, and supported features instead")
+	if o.RunMode == Submission {
+		if o.TestFilter != "" {
+			return errors.New("submission runs cannot filter checks; select APIs, profiles, and supported features instead")
+		}
+		return validateMetadata(o.Implementation, o.Suite)
 	}
 	return nil
 }
@@ -139,7 +149,7 @@ func validateFeatures(names, allowed []string) error {
 	seen := map[string]bool{}
 	for _, f := range names {
 		if !slices.Contains(allowed, f) {
-			return fmt.Errorf("supported feature %q is not offered by the selected profiles", f)
+			return fmt.Errorf("unsupported feature %q", f)
 		}
 		if seen[f] {
 			return fmt.Errorf("duplicate supported feature %q", f)
@@ -153,9 +163,7 @@ func validateFeatures(names, allowed []string) error {
 }
 
 func newReport(o Options, p profile) ConformanceReport {
-	supported := slices.DeleteFunc(slices.Clone(o.SupportedFeatures), func(f string) bool {
-		return !slices.Contains(p.features, f)
-	})
+	supported := slices.Clone(o.SupportedFeatures)
 	slices.Sort(supported)
 	return ConformanceReport{
 		APIVersion: ReportAPIVersion, Kind: ReportKind, Date: time.Now().UTC().Format(time.RFC3339Nano), RunMode: o.RunMode,
@@ -177,67 +185,13 @@ func newReport(o Options, p profile) ConformanceReport {
 	}
 }
 
-func connect(o Options) (Options, error) {
-	if o.Kubernetes != nil && o.ClusterInventory != nil {
-		return o, nil
-	}
-	cfg := o.Config
-	var err error
-	if cfg == nil {
-		rules := clientcmd.NewDefaultClientConfigLoadingRules()
-		rules.ExplicitPath = o.Kubeconfig
-		overrides := &clientcmd.ConfigOverrides{ClusterDefaults: clientcmd.ClusterDefaults, CurrentContext: o.Context}
-		cfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
-		if err != nil {
-			return o, fmt.Errorf("load kubeconfig: %w", err)
-		}
-	}
-	cfg = rest.CopyConfig(cfg)
-	cfg.Timeout = o.Timeout
-	if o.Kubernetes == nil {
-		o.Kubernetes, err = kubernetes.NewForConfig(cfg)
-		if err != nil {
-			return o, err
-		}
-	}
-	if o.ClusterInventory == nil {
-		o.ClusterInventory, err = cpclient.NewForConfig(cfg)
-		if err != nil {
-			return o, err
-		}
-	}
-	return o, nil
-}
-
-// DiscoveryInterface has no context parameters. For custom implementations,
-// stop waiting on cancellation; the buffered result lets the call finish later.
-func awaitDiscovery[T any](ctx context.Context, observe func() (T, error)) (T, error) {
-	var zero T
-	if err := ctx.Err(); err != nil {
-		return zero, err
-	}
-	type result struct {
-		value T
-		err   error
-	}
-	done := make(chan result, 1)
-	go func() {
-		value, err := observe()
-		done <- result{value: value, err: err}
-	}()
-	select {
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case r := <-done:
-		return r.value, r.err
-	}
-}
-
 func serverVersion(ctx context.Context, d discovery.DiscoveryInterface) (*version.Info, error) {
 	if client, ok := d.(*discovery.DiscoveryClient); ok {
-		body, err := client.RESTClient().Get().AbsPath("/version").Do(ctx).Raw()
+		response := client.RESTClient().Get().AbsPath("/version").Do(ctx)
+		body, err := response.Raw()
 		if err != nil {
-			return nil, err
+			// Error decodes the server's Status message, which Raw omits.
+			return nil, response.Error()
 		}
 		var info version.Info
 		if err := json.Unmarshal(body, &info); err != nil {
@@ -245,64 +199,238 @@ func serverVersion(ctx context.Context, d discovery.DiscoveryInterface) (*versio
 		}
 		return &info, nil
 	}
-	return awaitDiscovery(ctx, d.ServerVersion)
+	return awaitClientCall(ctx, d.ServerVersion)
 }
 
-func serverResources(ctx context.Context, d discovery.DiscoveryInterface) (*metav1.APIResourceList, error) {
+func discoverResource(ctx context.Context, o Options, checks map[string]bool, r servedResource) discovered {
+	if !checks[r.availabilityCheck] && !checks[r.namespacedCheck] {
+		return discovered{}
+	}
+	d, err := clientFor(ctx, o.Kubernetes.Discovery)
+	if err != nil {
+		return discovered{apiError: err}
+	}
+	var resources *metav1.APIResourceList
 	if client, ok := d.(*discovery.DiscoveryClient); ok {
-		resources := &metav1.APIResourceList{GroupVersion: cp.GroupVersion.String()}
-		err := client.RESTClient().Get().AbsPath("/apis/" + cp.GroupVersion.String()).Do(ctx).Into(resources)
-		return resources, err
-	}
-	return awaitDiscovery(ctx, func() (*metav1.APIResourceList, error) {
-		return d.ServerResourcesForGroupVersion(cp.GroupVersion.String())
-	})
-}
-
-// Run observes one profile and returns its report; use RunAll to select more
-// than one. It never registers clusters, writes resources, modifies Options,
-// or retries until an implementation appears conformant.
-func Run(ctx context.Context, options Options) (ConformanceReport, error) {
-	if selected, err := selectProfiles(options); err == nil && len(selected) > 1 {
-		return ConformanceReport{}, errors.New("more than one profile is selected; use RunAll")
-	}
-	reports, err := RunAll(ctx, options)
-	return reports[0], err
-}
-
-// RunAll observes each selected profile and returns one report per profile.
-func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
-	o := defaults(options)
-	selected, invalid := selectProfiles(o)
-	if invalid != nil {
-		selected = registry[:1]
+		resources = &metav1.APIResourceList{GroupVersion: cp.GroupVersion.String()}
+		err = client.RESTClient().Get().AbsPath("/apis/" + cp.GroupVersion.String()).Do(ctx).Into(resources)
 	} else {
-		invalid = validateOptions(o, selected)
+		resources, err = awaitClientCall(ctx, func() (*metav1.APIResourceList, error) {
+			return d.ServerResourcesForGroupVersion(cp.GroupVersion.String())
+		})
 	}
-	reports := make([]ConformanceReport, 0, len(selected))
-	errs := make([]error, 0, len(selected))
+	// net/http can return the caller's cancellation cause. A NotFound
+	// in that cause is unrelated to discovery. An independent 404 in
+	// the same error still proves that the API is missing.
+	missing := anyRequestError(err, context.Cause(ctx), func(e error) bool {
+		_, status := e.(apierrors.APIStatus)
+		return status && apierrors.IsNotFound(e)
+	})
+	return discovered{resources: resources, apiError: err, groupNotFound: missing}
+}
+
+// Run observes one profile. On invalid selection or shared options it
+// returns check diagnostics without a writable profile name or API.
+// Use RunAll to select multiple profiles.
+// Run never registers clusters, writes resources, or modifies Options.
+// It observes once. Client-go may retry individual requests.
+func Run(ctx context.Context, options Options) (ConformanceReport, error) {
+	o := defaults(options)
+	selected, err := selectProfiles(o)
+	if len(selected) > 1 {
+		err = errors.New("more than one profile is selected; use RunAll")
+	}
+	if err == nil {
+		var runs []profileRun
+		runs, err = selectChecks(o, selected)
+		if err == nil {
+			ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+			defer cancel()
+			p := runs[0]
+			if len(p.checks) > 0 {
+				o, err = connect(ctx, o)
+				if err == nil {
+					err = observationContextError(ctx, ctx.Err())
+				}
+				if err != nil {
+					// A profile-specific error must not hide an invalid connection.
+					p.name, p.api = "", ""
+				} else {
+					err = p.validateRunEnvironment(o)
+				}
+			}
+			report, runErr := p.run(ctx, o, err)
+			// Preserve explicit profile validation diagnostics, but never
+			// write a result for an interrupted or failed client setup.
+			if !p.started && (err == nil || ctx.Err() != nil) {
+				report.Profiles[0].Name, report.Profiles[0].API = "", ""
+			}
+			return report, runErr
+		}
+	}
+	// Keep legacy check outcomes without allowing invalid inputs to replace a report.
+	diagnostic := diagnosticProfile(o)
+	if len(selected) == 1 {
+		diagnostic = selected[0]
+	}
+	diagnostic.name, diagnostic.api = "", ""
+	p := profileRun{profile: diagnostic}
+	return p.run(ctx, o, err)
+}
+
+// Use the requested catalog if the selectors identify a single known profile,
+// even when the other selector is misspelled. Otherwise keep the legacy catalog.
+func diagnosticProfile(o Options) profile {
+	var matches []profile
+	for _, p := range registry {
+		if slices.Contains(o.APIs, p.api) || slices.Contains(o.Profiles, p.name) {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	return clusterProfileProducer
+}
+
+type profileRun struct {
+	profile
+	checks  map[string]bool
+	started bool // The first discovery call has been attempted.
+}
+
+func (p profileRun) validateRunEnvironment(o Options) error {
+	err := p.validateEnvironment(p.environment(o))
+	if errors.Is(err, errMissingDecisionNamespace) {
+		return errors.New("decision-namespace is required: set Options.DecisionNamespace or pass --decision-namespace")
+	}
+	return err
+}
+
+func selectChecks(o Options, selected []profile) ([]profileRun, error) {
+	if err := validateOptions(o, selected); err != nil {
+		return nil, err
+	}
+	filter, err := ginkgotypes.ParseLabelFilter(o.TestFilter)
+	if err != nil {
+		return nil, fmt.Errorf("invalid test filter: %w", err)
+	}
+	runs := make([]profileRun, 0, len(selected))
 	for _, p := range selected {
-		report, err := run(ctx, o, p, invalid)
-		reports = append(reports, report)
-		errs = append(errs, err)
+		checks := map[string]bool{}
+		for _, req := range p.catalog {
+			level := RequiredLabel
+			if req.Optional() {
+				level = OptionalLabel
+			}
+			if filter([]string{req.ID, level, p.api, p.name, req.Feature}) {
+				checks[req.ID] = true
+			}
+		}
+		runs = append(runs, profileRun{profile: p, checks: checks})
 	}
-	if invalid != nil {
-		return reports, invalid
+	return runs, nil
+}
+
+// RunAll returns one report per matching profile once observation begins.
+// It returns nil and an error for invalid inputs, client setup failures,
+// or cancellation before observation starts.
+func RunAll(ctx context.Context, options Options) ([]ConformanceReport, error) {
+	return runAll(ctx, defaults(options), false)
+}
+
+// Only RunConformance writes files. RunAll does not require an accessible
+// output directory when a downstream caller consumes reports in memory.
+func runAll(ctx context.Context, o Options, checkOutput bool) ([]ConformanceReport, error) {
+	selected, err := selectProfiles(o)
+	if err != nil {
+		return nil, err
+	}
+	if len(selected) > 1 && !o.ReportPerAPI {
+		return nil, errors.New("multiple profiles require Options.ReportPerAPI or --report-output per-api")
+	}
+	runs, err := selectChecks(o, selected)
+	if err != nil {
+		return nil, err
+	}
+	runs = slices.DeleteFunc(runs, func(p profileRun) bool { return len(p.checks) == 0 })
+	if len(runs) == 0 {
+		return nil, errors.New("no checks selected")
+	}
+	for _, p := range runs {
+		if err := p.validateRunEnvironment(o); err != nil {
+			return nil, fmt.Errorf("%s: %w", p.name, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	// A connection that could not be initialized must not produce writable reports.
+	o, err = connect(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	if checkOutput {
+		dir := reportDirectoryPath(o.ReportDirectory)
+		if err := checkReportDirectory(dir); err != nil {
+			return nil, fmt.Errorf("prepare report directory: %w", err)
+		}
+		for _, p := range runs {
+			if _, err := reportBase(dir, o.ReportFormats, o.ReportPerAPI, p.api); err != nil {
+				return nil, err
+			}
+		}
+	}
+	reports := make([]ConformanceReport, 0, len(runs))
+	errs := make([]error, 0, len(runs))
+	for _, p := range runs {
+		opts := o
+		if len(selected) > 1 {
+			opts.SupportedFeatures = slices.DeleteFunc(slices.Clone(o.SupportedFeatures), func(f string) bool {
+				return !slices.Contains(p.features, f)
+			})
+		}
+		report, err := p.run(ctx, opts, nil)
+		// The deadline can expire while building the first report.
+		// Once any observation starts, keep diagnostics for all profiles.
+		if !p.started && len(reports) == 0 {
+			return nil, err
+		}
+		reports = append(reports, report)
+		if err != nil {
+			if len(selected) > 1 {
+				err = fmt.Errorf("%s: %w", p.name, err)
+			}
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 1 {
+		return reports, errs[0]
 	}
 	return reports, errors.Join(errs...)
 }
 
 // run observes one profile; invalid is a setup error already found in the options.
-func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceReport, error) {
-	report := newReport(o, p)
+func (p *profileRun) run(ctx context.Context, o Options, invalid error) (ConformanceReport, error) {
+	report := newReport(o, p.profile)
+	var versionErr error
 	abort := func(err error) (ConformanceReport, error) {
 		report.Errors = append(report.Errors, err.Error())
+		if versionErr != nil {
+			err = errors.Join(versionErr, err)
+		}
 		finish(&report)
+		if report.Result == Failure {
+			err = errors.Join(err, fmt.Errorf("conformance result: %s", report.Result))
+		}
 		return report, err
 	}
 	fillAll := func(state Outcome, message string) {
 		for _, req := range p.catalog {
-			report.Profiles[0].Tests = append(report.Profiles[0].Tests, outcome(req, state, message))
+			result := outcome(req, state, message)
+			if p.checks != nil && !p.checks[req.ID] {
+				result = outcome(req, Skipped, excludedByFilter)
+			}
+			report.Profiles[0].Tests = append(report.Profiles[0].Tests, result)
 		}
 	}
 	failSetup := func(err error) (ConformanceReport, error) {
@@ -312,52 +440,63 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	if invalid != nil {
 		return failSetup(invalid)
 	}
-	filter, err := ginkgotypes.ParseLabelFilter(o.TestFilter)
-	if err != nil {
-		return failSetup(fmt.Errorf("invalid test filter: %w", err))
-	}
-	selected := func(req Requirement) bool {
-		level := RequiredLabel
-		if req.Optional() {
-			level = OptionalLabel
-		}
-		return filter([]string{req.ID, level, p.api, p.name, req.Feature})
-	}
-	if !slices.ContainsFunc(p.catalog, selected) {
+	if len(p.checks) == 0 {
+		report.Profiles[0].Name, report.Profiles[0].API = "", ""
 		fillAll(Skipped, excludedByFilter)
 		return abort(errors.New("no checks selected"))
 	}
-	if o.RunMode == Submission {
-		if err := validateMetadata(report); err != nil {
-			return failSetup(err)
+	d, err := clientFor(ctx, o.Kubernetes.Discovery)
+	if err != nil {
+		return failSetup(err)
+	}
+	p.started = true
+	info, err := serverVersion(ctx, d)
+	if err == nil {
+		if info == nil || strings.TrimSpace(info.GitVersion) == "" {
+			err = errors.New("missing gitVersion in /version response")
+		} else {
+			report.Environment.KubernetesVersion = info.GitVersion
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
-	defer cancel()
-	o, err = connect(o)
-	if err != nil {
+	if cause := observationContextError(ctx, err); cause != nil {
+		if ctx.Err() != nil && errors.Is(cause, ctx.Err()) {
+			return failSetup(cause)
+		}
+		err = cause
+	}
+	// Submissions require the server version. Keep a failed lookup even
+	// when a later observation also fails, but finish any remaining checks.
+	if err != nil && o.RunMode == Submission {
+		versionErr = fmt.Errorf("read Kubernetes version: %w", err)
+		report.Errors = append(report.Errors, versionErr.Error())
+	} else if err != nil {
+		slog.WarnContext(ctx, "Kubernetes version unavailable during development run", "profile", p.name, "error", err)
+	}
+	if err := observationContextError(ctx, ctx.Err()); err != nil {
 		return failSetup(err)
 	}
-	d := o.Kubernetes.Discovery()
-	if info, verr := serverVersion(ctx, d); verr == nil && info != nil {
-		report.Environment.KubernetesVersion = info.GitVersion
-	}
-	if err = ctx.Err(); err != nil {
-		return failSetup(err)
-	}
-	check, err := p.observe(ctx, o, &report)
-	if err != nil {
+	check, err := p.observe(ctx, o, &report, p.checks)
+	if check == nil {
 		return failSetup(err)
 	}
 	for _, req := range p.catalog {
 		result := outcome(req, Skipped, excludedByFilter)
-		if selected(req) {
+		if p.checks[req.ID] {
 			result = check(req)
 		}
 		report.Profiles[0].Tests = append(report.Profiles[0].Tests, result)
 	}
+	if err != nil {
+		return abort(err)
+	}
 	finish(&report)
 	if o.RunMode == Submission {
+		if versionErr != nil {
+			if result := report.Profiles[0].Result; result != Success {
+				return report, errors.Join(versionErr, fmt.Errorf("conformance result: %s", result))
+			}
+			return report, versionErr
+		}
 		if err := ValidateReport(report, true); err != nil {
 			return abort(err)
 		}
@@ -368,31 +507,127 @@ func run(ctx context.Context, o Options, p profile, invalid error) (ConformanceR
 	return report, nil
 }
 
+// An injected client may time out or cancel a request before the shared
+// deadline. Keep that cause available to callers as well as in check results.
+func observationContextError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	// A request can time out independently of a caller's cancellation.
+	if !errors.Is(err, context.DeadlineExceeded) &&
+		(anyRequestError(err, context.Cause(ctx), requestTimedOut) || rateLimitExceedsDeadline(ctx, err)) {
+		err = fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
+	}
+	// net/http can return the caller's cancellation cause instead of
+	// ctx.Err(). Preserve the completed request, cancellation and cause.
+	if stopped := ctx.Err(); stopped != nil {
+		if !errors.Is(err, stopped) {
+			err = errors.Join(err, stopped)
+		}
+		if cause := context.Cause(ctx); !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
+func requestTimedOut(err error) bool {
+	if _, ok := err.(apierrors.APIStatus); ok {
+		return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err)
+	}
+	timeout, ok := err.(interface{ Timeout() bool })
+	return ok && timeout.Timeout()
+}
+
+// A request can wrap or join multiple failures. Looking at only the
+// first status or the outermost Timeout method can hide a later cause.
+// Ignore the caller's cancellation cause and wrappers that forward it
+// (such as url.Error.Timeout), but still visit independent sibling errors.
+func anyRequestError(err, cancelCause error, match func(error) bool) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if match(err) && !errors.Is(cancelCause, err) && !errors.Is(err, cancelCause) {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), func(child error) bool {
+				return anyRequestError(child, cancelCause, match)
+			})
+		}
+	}
+	return false
+}
+
+func rateLimitExceedsDeadline(ctx context.Context, err error) bool {
+	// client-go wraps an untyped x/time/rate error when even the next
+	// token would arrive too late. The context is still live at this point.
+	_, bounded := ctx.Deadline()
+	return bounded && anyRequestError(err, context.Cause(ctx), func(e error) bool {
+		return e.Error() == "rate: Wait(n=1) would exceed context deadline"
+	})
+}
+
 // readNamespace fails setup when a selected namespace is missing. Forbidden is
 // tolerated because observing the objects in it does not need namespace access.
 func readNamespace(ctx context.Context, o Options, role, namespace string) error {
-	if _, err := o.Kubernetes.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{}); err != nil &&
-		!apierrors.IsForbidden(err) {
+	namespaces, err := clientFor(ctx, func() coreclient.NamespaceInterface {
+		core := o.Kubernetes.CoreV1()
+		if invalidClient(core) {
+			return nil
+		}
+		return core.Namespaces()
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := namespaces.Get(ctx, namespace, metav1.GetOptions{}); err != nil {
+		if cause := observationContextError(ctx, err); cause != nil {
+			err = cause
+		} else if apierrors.IsForbidden(err) {
+			return nil
+		}
 		return fmt.Errorf("read %s namespace %q: %w", role, namespace, err)
 	}
-	return nil
+	return observationContextError(ctx, ctx.Err())
+}
+
+func listClusterProfiles(ctx context.Context, o Options, namespace string) (*cp.ClusterProfileList, error) {
+	profiles, err := clientFor(ctx, func() inventoryclient.ClusterProfileInterface {
+		api := o.ClusterInventory.ApisV1alpha2()
+		if invalidClient(api) {
+			return nil
+		}
+		return api.ClusterProfiles(namespace)
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, err := profiles.List(ctx, metav1.ListOptions{})
+	if list == nil && err == nil {
+		return nil, errors.New("ClusterProfile client returned a nil list")
+	}
+	return list, err
 }
 
 func observeClusterProfiles(
 	ctx context.Context,
 	o Options,
 	r *ConformanceReport,
+	checks map[string]bool,
 ) (func(Requirement) TestResult, error) {
 	if err := readNamespace(ctx, o, "inventory", o.Namespace); err != nil {
 		return nil, err
 	}
 	s := snapshot{expected: o.ExpectedClusters}
-	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
-	if s.apiError != nil {
-		s.profileError = s.apiError
-	} else {
+	s.discovered = discoverResource(ctx, o, checks, clusterProfileResource)
+	s.profileError = s.apiError
+	needsList := len(checks) != 1 || !checks[CheckNamespaced]
+	if s.apiError == nil && needsList {
 		var list *cp.ClusterProfileList
-		list, s.profileError = o.ClusterInventory.ApisV1alpha2().ClusterProfiles(o.Namespace).List(ctx, metav1.ListOptions{})
+		list, s.profileError = listClusterProfiles(ctx, o, o.Namespace)
 		if s.profileError == nil {
 			s.profiles = list.Items
 		}
@@ -402,9 +637,13 @@ func observeClusterProfiles(
 		return o.ClusterManager != "" && p.Spec.ClusterManager.Name != o.ClusterManager
 	})
 	for _, p := range s.profiles {
-		r.Environment.ObservedProfiles = append(r.Environment.ObservedProfiles, referenceTo(p.ObjectMeta))
+		manager := p.Spec.ClusterManager.Name
+		r.Environment.ObservedProfiles = append(r.Environment.ObservedProfiles, ObservedProfile{
+			ObjectReference: referenceTo(p.ObjectMeta),
+			ClusterManager:  &manager,
+		})
 	}
-	return func(req Requirement) TestResult { return check(req, s) }, nil
+	return func(req Requirement) TestResult { return check(req, s) }, observationContextError(ctx, s.profileError)
 }
 
 func finish(r *ConformanceReport) {
@@ -422,158 +661,25 @@ func RunConformance(t *testing.T, options Options) {
 	ctx := context.Background()
 	if deadline, ok := t.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
+		// The test runner stops the process at its deadline. Leave a tenth
+		// of the remaining time (up to one second) for writing the reports.
+		reserve := min(time.Second, max(0, time.Until(deadline)/10))
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
 		defer cancel()
 	}
-	reports, err := RunAll(ctx, o)
+	reports, err := runAll(ctx, o, true)
+	if err != nil && len(reports) == 0 {
+		t.Errorf("%v (no reports written to %q, any existing files are from an earlier run)", err, o.ReportDirectory)
+		return
+	}
+	if writeErr := writeReports(o.ReportDirectory, o.ReportFormats, o.ReportPerAPI, reports); writeErr != nil {
+		t.Errorf("write conformance report: %v", writeErr)
+	}
 	for _, report := range reports {
-		if writeErr := WriteReports(o.ReportDirectory, o.ReportFormats, o.ReportPerAPI, report); writeErr != nil {
-			t.Errorf("write conformance report: %v", writeErr)
-		}
 		p := report.Profiles[0]
 		t.Logf("%s: %s (%d checks)", p.Name, report.Result, p.Statistics.Total)
 	}
 	if err != nil {
 		t.Error(err)
 	}
-}
-
-type csvFlag struct{ target *[]string }
-
-func (v csvFlag) String() string {
-	if v.target == nil {
-		return ""
-	}
-	return strings.Join(*v.target, ",")
-}
-
-func (v csvFlag) Set(s string) error { *v.target = splitList(s); return nil }
-func splitList(s string) []string {
-	out := []string{}
-	for _, item := range strings.Split(s, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			out = append(out, item)
-		}
-	}
-	return out
-}
-
-// RegisterFlags adds observer options to a downstream command's own FlagSet.
-func RegisterFlags(fs *flag.FlagSet, o *Options) {
-	*o = defaults(*o)
-	fs.StringVar(&o.Kubeconfig, "kubeconfig", o.Kubeconfig, "kubeconfig of the inventory cluster")
-	fs.StringVar(&o.Context, "context", o.Context, "kubeconfig context")
-	fs.StringVar(&o.Namespace, "namespace", o.Namespace, "inventory namespace")
-	fs.StringVar(
-		&o.ClusterManager,
-		"cluster-manager",
-		o.ClusterManager,
-		"spec.clusterManager.name under test; empty observes all managers",
-	)
-	fs.IntVar(
-		&o.ExpectedClusters,
-		"expected-clusters",
-		o.ExpectedClusters,
-		"expected number of managed profiles; zero requires at least one",
-	)
-	fs.StringVar(
-		&o.DecisionNamespace,
-		"decision-namespace",
-		o.DecisionNamespace,
-		"namespace a scheduler publishes PlacementDecisions to",
-	)
-	fs.StringVar(
-		&o.SchedulerName,
-		"scheduler-name",
-		o.SchedulerName,
-		"schedulerName under test; empty observes all schedulers",
-	)
-	apis, names := make([]string, 0, len(registry)), make([]string, 0, len(registry))
-	for _, p := range registry {
-		apis, names = append(apis, p.api), append(names, p.name)
-	}
-	fs.Var(csvFlag{&o.APIs}, "apis", "APIs to observe ("+strings.Join(apis, ", ")+"); default "+apis[0])
-	fs.Var(csvFlag{&o.Profiles}, "profiles", "conformance profiles ("+strings.Join(names, ", ")+"); default "+names[0])
-	fs.Var(csvFlag{&o.SupportedFeatures}, "supported-features", "optional capabilities claimed by this implementation")
-	fs.StringVar(&o.TestFilter, "test-filter", o.TestFilter, "development-only label expression")
-	fs.StringVar(&o.RunMode, "run-mode", o.RunMode, "development or submission")
-	fs.StringVar(
-		&o.Implementation.Organization,
-		"organization",
-		o.Implementation.Organization,
-		"implementation organization",
-	)
-	fs.StringVar(&o.Implementation.Project, "project", o.Implementation.Project, "implementation project")
-	fs.StringVar(&o.Implementation.Version, "version", o.Implementation.Version, "implementation version")
-	fs.StringVar(&o.Implementation.Revision, "revision", o.Implementation.Revision, "implementation source commit")
-	fs.BoolVar(
-		&o.Implementation.Dirty,
-		"dirty",
-		o.Implementation.Dirty,
-		"implementation source contains uncommitted changes",
-	)
-	fs.StringVar(&o.Implementation.Mode, "mode", o.Implementation.Mode, "implementation operating mode")
-	fs.StringVar(&o.Implementation.URL, "url", o.Implementation.URL, "implementation URL")
-	fs.Var(csvFlag{&o.Implementation.Contact}, "contact", "maintainer contacts")
-	fs.StringVar(
-		&o.Implementation.Reproduction,
-		"reproduction",
-		o.Implementation.Reproduction,
-		"pinned test source or reproduction artifact URL",
-	)
-	fs.StringVar(&o.Suite.Version, "suite-version", o.Suite.Version, "suite module version or source snapshot")
-	fs.StringVar(
-		&o.Suite.Revision,
-		"suite-revision",
-		o.Suite.Revision,
-		"suite source commit; explicit for local replacements",
-	)
-	fs.BoolVar(&o.Suite.Dirty, "suite-dirty", o.Suite.Dirty, "suite source contains uncommitted changes")
-	fs.StringVar(&o.ReportDirectory, "report-dir", o.ReportDirectory, "report output directory")
-	fs.Var(csvFlag{&o.ReportFormats}, "report-format", "html,yaml")
-	fs.Func("report-output", "single or per-api", func(v string) error {
-		switch v {
-		case "single":
-			o.ReportPerAPI = false
-		case "per-api":
-			o.ReportPerAPI = true
-		default:
-			return fmt.Errorf("unknown report-output %q", v)
-		}
-		return nil
-	})
-	fs.DurationVar(&o.Timeout, "timeout", o.Timeout, "deadline for API observations")
-}
-
-// Legacy CLI flags remain available to existing TestConformance importers.
-var cliOptions Options
-
-func init() {
-	RegisterFlags(flag.CommandLine, &cliOptions)
-	registerLegacyFlags(flag.CommandLine)
-}
-
-func registerLegacyFlags(fs *flag.FlagSet) {
-	if fs.Lookup("ginkgo.label-filter") == nil {
-		fs.String("ginkgo.label-filter", "", "alias for test-filter; combined with test-filter using AND")
-	}
-	if fs.Lookup("ginkgo.v") == nil {
-		fs.Bool("ginkgo.v", false, "compatibility flag; Go test -v controls verbosity")
-	}
-}
-
-func optionsWithLegacyFilter(fs *flag.FlagSet, o Options) Options {
-	if f := fs.Lookup("ginkgo.label-filter"); f != nil && f.Value.String() != "" {
-		if o.TestFilter == "" {
-			o.TestFilter = f.Value.String()
-		} else {
-			o.TestFilter = fmt.Sprintf("(%s) && (%s)", o.TestFilter, f.Value.String())
-		}
-	}
-	return o
-}
-
-func TestConformance(t *testing.T) {
-	t.Helper()
-	RunConformance(t, optionsWithLegacyFilter(flag.CommandLine, cliOptions))
 }

@@ -79,7 +79,8 @@ check counts these exclusions. A positive index proves that the slice needs
 a key, so the report names it and changes an otherwise passing key check to
 `skipped`. In a shared namespace this can make the result `partial` even if
 another scheduler published the slice.
-Omit the filter to check every slice in the namespace.
+An empty filter selects every slice in the namespace. A scheduler filter
+containing only whitespace is invalid.
 
 During a reschedule, the suite looks for earlier indexes under the same key
 in all selected revisions. An unselected revision can explain an earlier
@@ -114,15 +115,18 @@ as the scheduler published them.
 | Decision key correlation | Published keys and indexes | All slices of a multi-slice decision share the same non-empty `decision-key` |
 | Optional capabilities | Selected decisions | Reported individually; required for success when claimed |
 
-An invalid ClusterProfile name or namespace fails the reference check
-without a lookup. If the suite cannot list ClusterProfiles in one namespace,
-the result is `unknown` unless it also finds an invalid or missing target.
-In that case the check fails and reports both problems.
+A reference with an invalid ClusterProfile name or namespace fails resolution
+without a lookup. If a list request fails, the suite still checks other
+namespaces while the shared timeout allows. A confirmed invalid or missing
+reference fails the check even if other references remain unverified.
 
 The suite lists decisions and referenced ClusterProfiles separately. Changes
 between those reads can look like missing references. Use stable test data.
 Each namespace with valid references needs a list request, so large runs
-may need a longer `--timeout`.
+may need a longer `--timeout`. This budget covers all selected profiles.
+Allow extra time in the Go test timeout for report output. For example,
+use `go test -timeout 3m` with `-args --timeout 2m`. The runner reserves
+10% of the remaining Go test time, up to one second, for writing reports.
 
 An empty `decisions: []` is a valid scheduling result. It has no missing or
 duplicate references. If there are no PlacementDecision objects at all,
@@ -278,24 +282,90 @@ one revision still fail.
 
 | Option | Meaning |
 | --- | --- |
-| `--kubeconfig`, `--context` | Connection to the inventory cluster; standard Kubernetes loading rules apply when omitted |
-| `--namespace` | Required inventory namespace |
-| `--cluster-manager` | `spec.clusterManager.name` selection; empty inspects all managers |
+| `--kubeconfig`, `--context` | Connection to the inventory cluster; defaults to the current kubeconfig context when omitted |
+| `--namespace` | Inventory namespace, required when the ClusterProfile profile runs |
+| `--cluster-manager` | Exact match on `spec.clusterManager.name`, including names such as `-legacy-manager` stored via `v1alpha1`. Empty selects all managers. Whitespace alone is invalid. |
 | `--expected-clusters` | Zero requires at least one selected profile; a positive value requires exactly that number |
-| `--decision-namespace` | Namespace a scheduler publishes PlacementDecisions to; required when that profile is selected |
+| `--decision-namespace` | Namespace where the scheduler publishes PlacementDecisions, required when that profile runs |
 | `--scheduler-name` | Select revisions containing a matching slice, including all slices with that key and revision. Empty or omitted selects all schedulers. |
 | `--apis`, `--profiles` | API/profile selection: `ClusterProfile`, `PlacementDecision` and `CLUSTERPROFILE-PRODUCER`, `PLACEMENTDECISION-PRODUCER`; defaults to the ClusterProfile producer |
 | `--supported-features` | Comma-separated Optional capabilities claimed by the implementation |
 | `--test-filter` | Development-only label expression using check IDs, API/profile names, Required, Optional, or features |
 | `--run-mode` | `development` (default) or `submission` |
-| `--timeout` | API observation deadline; defaults to 30 seconds |
+| `--timeout` | Shared deadline for all selected API observations, 30 seconds by default |
 | `--report-dir` | Output directory; defaults to the working directory |
 | `--report-format` | `html`, `yaml`, or both; defaults to `html` |
 | `--report-output` | `single` (default) or `per-api`; more than one selected profile requires `per-api` |
 
-Unknown APIs, profiles, or features fail the run. A claimed feature must belong
-to a selected profile. Use `--test-filter` to select
-observer checks during development and Go test `-v` to control verbosity. Use
+Omit both selectors to run only the ClusterProfile producer. Setting
+`--decision-namespace` or `--scheduler-name` alone does not select PlacementDecision.
+The standard runner rejects positional arguments. Go stops parsing flags at
+the first one, so pass each list as one argument, for example
+`--apis=ClusterProfile,PlacementDecision`. The test rejects a separate
+value starting with `--`, a registered flag such as `-context=local`, or
+a help flag such as `-h` or `-help`. This also covers custom Go flags
+registered by the test binary. Use `=` to pass a literal value that looks
+like a flag, as in `--mode=--context=local` or `--extra-arg=--verbose`.
+An empty `--apis`, `--profiles` or `--report-format` list fails the run, as do unknown
+APIs, profiles, or features. A claimed feature must belong to a selected profile.
+An empty `--supported-features` list claims no optional capabilities.
+
+For a specific cluster, pass `--kubeconfig` or `--context`. Omitting both
+keeps the existing client-go defaults. If no configuration supplies a
+server, this can select `KUBERNETES_MASTER` or `http://localhost:8080`.
+The standard runner does not automatically select a Pod's service
+account. To use that account, pass the result of `rest.InClusterConfig()`
+through `Options.Config`.
+
+If you supply either connection flag, the selected context must identify
+a cluster with a server address. A server URL can include a path prefix
+such as `/clusters/west`. Supply a hostname or IP address. Resolve
+environment variables such as `$KUBERNETES_SERVICE_HOST` before passing
+the URL. Client-go escapes literal characters such as spaces and `*`
+as `%20` and `%2A`. The suite rejects queries, fragments, repeated slashes,
+`..` segments and paths where client-go would discard an explicit escape
+such as `/clusters/east%2Fwest`. With or without those flags, any cluster or user
+named by the selected context must exist in the configuration.
+For `proxy-url`, use an HTTP, HTTPS or SOCKS5 address such as
+`http://proxy.example:8080`. A trailing slash is optional. The suite
+rejects other paths, queries and fragments because the transport ignores them.
+
+Use an explicit `https://` URL for a kubeconfig with credentials or TLS
+settings such as a CA or `tls-server-name`, including when the server comes
+from `KUBERNETES_MASTER`. A bare host and port can select HTTP before
+client-go reads those settings. An empty CA file is an error. To use
+the system roots, omit the CA settings. Supply a client certificate and
+key together, and a username with any password.
+Use a regular file containing a single non-empty token, even if you also
+provide an inline token. An inline kubeconfig token must contain no
+whitespace. A token file may end with a newline. Client-go copies the file
+into `rest.Config.BearerToken` when loading it. With `BearerTokenFile` set,
+the suite trims a verbatim copy of the current file. It also accepts one
+final LF or CRLF on a cached token because the file can rotate between
+loading the configuration and running the suite.
+The suite rejects pipes because client-go reads the file again on refresh.
+A direct `rest.Config` with credentials or TLS settings also requires HTTPS. A bare
+`host:port` without TLS settings can default to HTTP. Use a server URL
+such as `https://hub.example:6443` when supplying a token.
+The suite does not fall back to a default server or in-cluster credentials for an
+incomplete selection. Downstream users can supply
+[their own defaults](#integrating-the-suite).
+Omit `--context` to use the current context. The CLI rejects explicitly
+blank values for both `--context` and `--kubeconfig`.
+To use the defaults for `--report-dir`, `--run-mode`, `--mode`,
+`--suite-version` or `--timeout`, omit those flags as well. The suite rejects
+explicit blank values for these flags and non-positive timeouts.
+For example, `--report-dir "$REPORT_DIR"` fails if the variable is empty
+so the suite cannot accidentally replace reports in the working directory.
+Omitting `--suite-version` records `development`. Submissions still require
+`--suite-revision` to identify the exact source commit.
+
+During development, `--test-filter` matches checks
+across the selected profiles. For example, when both APIs are selected,
+`--test-filter PlacementDecision` observes only PlacementDecisions and writes
+only their report. Files from earlier runs for excluded profiles remain
+unchanged. No match across the selection fails the run.
+Use Go test `-v` to control verbosity. Use
 `go test -run '^TestConformance$' . -args -help` from `conformance/` for all flags,
 including implementation and suite metadata.
 
@@ -317,7 +387,9 @@ alone does not identify the suite used to test an implementation. A local
 workspace or replacement can be used for suite development; reports must identify
 the actual suite source, as described in the [submission guide](reports/README.md).
 
-Add the following entry point in `conformance_test.go`:
+#### Use the standard test runner
+
+In a dedicated test package, add this entry point to `conformance_test.go`:
 
 ```go
 package conformance_test
@@ -325,26 +397,128 @@ package conformance_test
 import (
 	"testing"
 
-	"sigs.k8s.io/cluster-inventory-api/conformance"
+	"sigs.k8s.io/cluster-inventory-api/conformance/cli"
 )
 
 func TestClusterInventoryConformance(t *testing.T) {
-	conformance.TestConformance(t)
+	cli.RunConformance(t)
 }
 ```
 
-Run this test with `go test -count=1 -run '^TestClusterInventoryConformance$' -v .`,
-passing the observer flags after `-args` as in [Running Tests](#running-tests).
-An implementation's CI can prepare the inventory, execute this test, and retain
-the reports as artifacts.
+Run `go test -count=1 -run '^TestClusterInventoryConformance$' -v .` with
+the flags after `-args` as in [Running Tests](#running-tests). Use a fresh
+`--report-dir` for each CI run so a failed invocation cannot publish an
+earlier run's reports.
 
-For programmatic configuration, `RunConformance(t, options)` accepts per-run
-`Options`, including connection settings or explicit clients. `Run(ctx, options)`
-returns a typed report and an error without invoking Go test failure handlers;
-`RunAll(ctx, options)` does the same for several selected profiles and returns one
-report per profile.
-`RegisterFlags` configures an independent `flag.FlagSet`. The `TestConformance`
-entry point uses observer flags registered on `flag.CommandLine` at import time.
+Importing `conformance/cli` registers both profiles' flags on Go's
+`flag.CommandLine`. Go parses them for the whole test binary, even when
+the test filter excludes conformance. If your binary already defines
+`--kubeconfig`, `--scheduler-name` or another suite flag, use the options
+API below to avoid duplicate flag registrations.
+
+#### Supply options from your own test or command
+
+Importing `conformance` alone registers no suite flags. Your program
+controls argument parsing and passes its selections to the suite.
+For example, a scheduler test with an existing Kubernetes REST config
+can run the PlacementDecision checks and save reports in its CI artifacts.
+
+```go
+conformance.RunConformance(t, conformance.Options{
+	Config:            cfg,
+	APIs:              []string{conformance.PlacementDecisionAPI},
+	DecisionNamespace: "decisions",
+	SchedulerName:     "fleet-scheduler",
+	ReportDirectory:   "artifacts/placement",
+})
+```
+
+Use named fields in `Options` literals. A zero timeout and an empty report
+directory select the defaults. Check for missing or explicitly blank values
+in your own parser before invoking the suite. Choose one connection source.
+
+- Set `Options.Kubeconfig`, `Options.Context`, or both to let the suite
+  load the selected kubeconfig and context.
+- To reuse a REST configuration from setup, set `Options.Config` with a
+  server host and leave `Kubeconfig` and `Context` unset. The suite cannot verify
+  which context was used to build an existing REST configuration.
+  Check the server and credentials in setup before passing that configuration.
+- If you supply both clients, omit `Config`, `Kubeconfig` and `Context`.
+  If you supply one client, specify `Config`, `Kubeconfig` or `Context`
+  for the other. Use the same cluster for both clients. For generated
+  clientsets, the suite checks the effective REST server's HTTP(S) scheme,
+  hostname and any port. It cannot recover the original configuration or
+  verify that the two clients reach the same cluster.
+
+The suite rejects connection settings it would otherwise ignore before
+making requests or writing reports.
+
+`Run(ctx, options)` returns a typed report and an error without invoking
+Go test failure handlers.
+`RunAll(ctx, options)` returns one report per matching profile once
+observation starts. Set `Options.ReportPerAPI` when selecting multiple
+profiles, including when consuming reports in memory. The function returns
+a nil slice and an error if validation or client initialization fails, or
+if the run is canceled before observation.
+Check the slice length before indexing it.
+In Go, nil and empty `Options.APIs` and
+`Options.Profiles` slices both mean that selector is unset.
+
+If observation stops early, use `errors.Is(err, context.Canceled)` or
+`errors.Is(err, context.DeadlineExceeded)` to distinguish cancellation from a
+timeout. A custom cancellation cause is also available through `errors.Is`.
+The report retains completed checks. If an injected client lookup or
+discovery method takes no context, it may finish in the background. The
+suite stops waiting at cancellation and ignores late results.
+In a multi-profile run, the error identifies the affected profiles.
+The shared deadline includes `/version`. If that request fails or returns
+a blank `gitVersion` while time remains, development runs log a warning
+and continue. Submissions retain version lookup errors
+alongside later observation failures. Exhausting the run deadline stops
+further requests. Observation starts with the first server version request.
+If cancellation occurs while preparing reports or obtaining the discovery client,
+the CLI preserves existing reports. After that call starts, the CLI writes
+a report for each selected profile. A profile that could not start before the
+deadline gets an `unknown` report, replacing any previous run at that path.
+
+The deadline includes loading kubeconfig, initializing the HTTP client and
+waiting for credentials. If client initialization cannot finish, the suite
+leaves earlier reports untouched. For exec authentication, setup checks
+that the command is available. A plugin that runs but fails to return
+credentials causes an observation error. A blocked file read or credential plugin
+may continue in the background. A plugin that keeps the test's stderr
+open can delay the exit of `go test` even after the report has been written.
+Configure a plugin timeout to bound its lifetime.
+Injected clients, custom HTTP transports and custom authentication
+providers must honor request cancellation, including during credential refresh.
+
+If `Run` receives invalid selectors, multiple profiles or invalid shared
+options, cannot initialize the clients, is canceled before observation,
+or matches no checks, it returns
+check diagnostics without a profile name or API.
+`WriteReports` rejects these diagnostics.
+For profile-specific setup errors, such as a missing decision namespace,
+`Run` returns a diagnostic report that the caller can choose to write.
+Selected checks are `unknown` and checks excluded by the filter remain `skipped`.
+
+`RunAll` and the CLI validate the inputs of every matching profile before
+observation. An invalid kubeconfig or context, missing or invalid namespace
+name, negative expected count, invalid shared option, overlapping profile
+outputs or filter that matches no checks leaves existing files untouched.
+Before observation, the CLI creates the output directory if needed and
+checks that it can create and remove a temporary file. It checks for path
+conflicts such as a directory named `report.yaml` before observation and
+again before writing. If the deadline expires during these initial output
+checks, the CLI leaves earlier reports untouched.
+Each file is replaced atomically. If the report itself
+is a symlink, the write replaces the link and leaves its target alone.
+If a file fails to render or write, the CLI reports the error and still
+tries the remaining formats and profiles. Check for errors before using
+the files together. An earlier report may remain at the failed path.
+An excluded profile needs no namespace.
+Only the availability and namespace scope checks request API resource
+discovery. Only the reference resolution check lists ClusterProfiles
+referenced by PlacementDecisions.
 
 ### Interpreting Results
 
@@ -370,11 +544,11 @@ capability rather than an additional normative requirement in the KEP.
 | `unknown` | At least one of those checks could not be determined, or a run error occurred, without a failure |
 | `failure` | A Required check found a violation, or a claimed feature did not meet its requirement |
 
-Precedence is `failure`, `unknown`, `partial`, then `success`. No selected checks
-produces `unknown` and a non-zero exit. A Go test exit code alone is not a
-conformance declaration; inspect the report's result and claimed features.
-The runner writes the report even when a check fails or verification is
-incomplete, and exits unsuccessfully for any result other than `success`.
+Precedence is `failure`, `unknown`, `partial`, then `success`. Inspect the
+report's result and claimed features when determining conformance.
+With valid inputs, the runner writes the report even when
+a check fails or verification is incomplete. It exits unsuccessfully for any
+result other than `success`.
 
 For access or discovery errors, check the kubeconfig and permissions before
 rerunning. If no selected profiles exist, verify registration, inventory
@@ -400,7 +574,7 @@ the binary if it differs from the build output directory. Execute it with Go
 test flags followed by observer options:
 
 ```sh
-"$CONFORMANCE_BIN_DIR/conformance.test" -test.run '^TestConformance$' -test.v \
+"$CONFORMANCE_BIN_DIR/conformance.test" -test.run='^TestConformance$' -test.v \
     --kubeconfig /absolute/path/hub.kubeconfig \
     --context inventory-hub \
     --namespace fleet-system \
@@ -441,7 +615,7 @@ This is a report schema, not a CRD to install; the tested API remains
 | Suite | Version or source snapshot, source commit, source state, and requirement catalog digest |
 | Specification | Fixed normative source revision and URL |
 | API | Group version and API types revision used by the suite, not an inferred installed CRD release |
-| Environment | Observed Kubernetes version, the profile's inputs (inventory, manager selection, and expected count, or decision namespace and scheduler), and object UID/resourceVersion |
+| Environment | Kubernetes version, namespace, filters, expected count, object identities and versions. [Recorded metadata](reports/README.md#validate-the-report) includes each profile's manager and the scheduler names and labels of selected and related decision slices. |
 | Profiles | Claimed features, every catalog check, counts, and computed results |
 
 Development reports can omit source metadata and contain filtered results. They
@@ -463,6 +637,8 @@ When changing a check, cover conforming and non-conforming observations, missing
 prerequisites, and access errors in [suite_test.go](suite_test.go) for ClusterProfile
 or [placementdecision_test.go](placementdecision_test.go) for PlacementDecision. Changes to
 report acceptance or matrix generation belong in [report_test.go](report_test.go).
+For changes to [flag handling](cli/cli.go) or [client setup](connection.go),
+use [cli_test.go](cli_test.go) or [connection_test.go](connection_test.go).
 Keep the observer read-only and preserve the distinction between a failed check
 and an environment that prevents verification.
 

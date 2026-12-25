@@ -97,19 +97,21 @@ const (
 	Undetermined Result = "unknown"
 )
 
+// Use quoted YAML for multiline input. Leading tabs in a literal block
+// can be mistaken for indentation when the report is read back.
 type Source struct {
-	Version  string `json:"version"  yaml:"version"`
+	Version  string `json:"version"  yaml:"version,flow"`
 	Revision string `json:"revision" yaml:"revision"`
 	Dirty    bool   `json:"dirty"    yaml:"dirty"`
 }
 
 type Implementation struct {
-	Organization string `json:"organization" yaml:"organization"`
-	Project      string `json:"project"      yaml:"project"`
+	Organization string `json:"organization" yaml:"organization,flow"`
+	Project      string `json:"project"      yaml:"project,flow"`
 	Source       `         json:",inline"      yaml:",inline"`
-	Mode         string   `json:"mode"         yaml:"mode"`
+	Mode         string   `json:"mode"         yaml:"mode,flow"`
 	URL          string   `json:"url"          yaml:"url"`
-	Contact      []string `json:"contact"      yaml:"contact"`
+	Contact      []string `json:"contact"      yaml:"contact,flow"`
 	// Reproduction points to a pinned test entry point or a reproducible source artifact.
 	Reproduction string `json:"reproduction" yaml:"reproduction"`
 }
@@ -137,16 +139,46 @@ type ObjectReference struct {
 	ResourceVersion string `json:"resourceVersion" yaml:"resourceVersion"`
 }
 
+// ObservedProfile records the manager used to select a ClusterProfile.
+// A legacy v1alpha1 name can be empty. A nil pointer means the report omitted it.
+type ObservedProfile struct {
+	// Keep a non-flow field last so the next entry stays in block style.
+	ClusterManager  *string `json:"clusterManager" yaml:"clusterManager,flow"`
+	ObjectReference `json:",inline" yaml:",inline"`
+}
+
+// ObservedDecision records only the metadata used for slice selection and checks.
+// Empty strings are observations. Missing or null values cannot stand in for them.
+type ObservedDecision struct {
+	ObjectReference `json:",inline" yaml:",inline"`
+	SchedulerName   *string        `json:"schedulerName" yaml:"schedulerName,flow"`
+	Labels          DecisionLabels `json:"labels" yaml:"labels"`
+}
+
+// DecisionLabels contains only the labels used by the slice checks.
+type DecisionLabels map[string]*string
+
+// MarshalYAML preserves missing evidence when a report is re-encoded.
+// A regular nil map encodes as {}, which means no labels were observed.
+func (labels DecisionLabels) MarshalYAML() (any, error) {
+	if labels == nil {
+		return nil, nil
+	}
+	return map[string]*string(labels), nil
+}
+
 type Environment struct {
-	KubernetesVersion  string            `json:"kubernetesVersion"  yaml:"kubernetesVersion"`
+	KubernetesVersion  string            `json:"kubernetesVersion"  yaml:"kubernetesVersion,flow"`
 	InventoryNamespace string            `json:"inventoryNamespace" yaml:"inventoryNamespace"`
-	ClusterManager     string            `json:"clusterManager"     yaml:"clusterManager"`
+	ClusterManager     string            `json:"clusterManager"     yaml:"clusterManager,flow"`
 	ExpectedClusters   int               `json:"expectedClusters"   yaml:"expectedClusters"`
-	ObservedProfiles   []ObjectReference `json:"observedProfiles"   yaml:"observedProfiles"`
+	ObservedProfiles   []ObservedProfile `json:"observedProfiles"   yaml:"observedProfiles"`
 	// PlacementDecision producer inputs; omitted from ClusterProfile reports.
-	DecisionNamespace string            `json:"decisionNamespace,omitempty" yaml:"decisionNamespace,omitempty"`
-	SchedulerName     string            `json:"schedulerName,omitempty"     yaml:"schedulerName,omitempty"`
-	ObservedDecisions []ObjectReference `json:"observedDecisions,omitempty" yaml:"observedDecisions,omitempty"`
+	DecisionNamespace string             `json:"decisionNamespace,omitempty" yaml:"decisionNamespace,omitempty"`
+	SchedulerName     string             `json:"schedulerName,omitempty"     yaml:"schedulerName,omitempty,flow"`
+	ObservedDecisions []ObservedDecision `json:"observedDecisions,omitempty" yaml:"observedDecisions,omitempty"`
+	// RelatedDecisions contribute only to the key, ordering and naming checks.
+	RelatedDecisions []ObservedDecision `json:"relatedDecisions,omitempty" yaml:"relatedDecisions,omitempty"`
 }
 
 type Requirement struct {
@@ -166,6 +198,16 @@ type TestResult struct {
 	Requirement `        json:",inline"           yaml:",inline"`
 	Outcome     Outcome `json:"outcome"           yaml:"outcome"`
 	Message     string  `json:"message,omitempty" yaml:"message,omitempty"`
+}
+
+// MarshalYAML keeps the next check in block style. A final scalar tagged
+// with flow carries that style into the next item in a YAML sequence.
+func (t TestResult) MarshalYAML() (any, error) {
+	return struct {
+		Requirement `yaml:",inline"`
+		Message     string  `yaml:"message,omitempty,flow"`
+		Outcome     Outcome `yaml:"outcome"`
+	}{t.Requirement, t.Message, t.Outcome}, nil
 }
 
 type Statistics struct {
@@ -199,11 +241,13 @@ type ConformanceReport struct {
 	Environment    Environment     `json:"environment"      yaml:"environment"`
 	Profiles       []ProfileReport `json:"profiles"         yaml:"profiles"`
 	Result         Result          `json:"result"           yaml:"result"`
-	Errors         []string        `json:"errors,omitempty" yaml:"errors,omitempty"`
+	Errors         []string        `json:"errors,omitempty" yaml:"errors,omitempty,flow"`
 }
 
 // Options scopes an observation run. Injected clients allow downstream runners
 // to reuse their connection; neither client is used to mutate resources.
+// Supply Config or Kubeconfig/Context to build missing clients. Leave all
+// three unset when supplying both clients.
 // Each selected profile gets its own report, so selecting more than one
 // requires ReportPerAPI.
 type Options struct {
@@ -247,6 +291,7 @@ type profile struct {
 	observed func(Environment) (kind, namespace string, objects []ObjectReference)
 	// namespaceColumn heads the matrix column showing that namespace.
 	namespaceColumn string
-	// observe reads the implementation's output once and returns the check for each requirement.
-	observe func(context.Context, Options, *ConformanceReport) (func(Requirement) TestResult, error)
+	// observe returns a nil check on setup failure. If observation is interrupted,
+	// the check still reports completed work alongside the returned error.
+	observe func(context.Context, Options, *ConformanceReport, map[string]bool) (func(Requirement) TestResult, error)
 }

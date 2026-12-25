@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	cp "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
+	inventoryclient "sigs.k8s.io/cluster-inventory-api/client/clientset/versioned/typed/apis/v1alpha2"
 )
 
 const (
@@ -76,7 +77,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckReferenceUniqueness,
-		Description: "A decision lists each ClusterProfile at most once",
+		Description: "Each decision revision lists each ClusterProfile at most once across all its slices",
 		Level:       LevelMust,
 		Scope:       ScopeDecision,
 		Ref:         placementDecisionRef("summary"),
@@ -106,7 +107,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckSchedulerNamePresence,
-		Description: "schedulerName is reported",
+		Description: "Every selected slice, including siblings in a matching revision, reports a non-blank schedulerName",
 		Level:       LevelInformative,
 		Feature:     SchedulerName,
 		Scope:       ScopeDecision,
@@ -114,7 +115,7 @@ var placementDecisionCatalog = []Requirement{
 	},
 	{
 		ID:          CheckDecisionReasonPresence,
-		Description: "Every decision entry reports a reason",
+		Description: "Every selected decision entry reports a non-blank reason",
 		Level:       LevelInformative,
 		Feature:     DecisionReason,
 		Scope:       ScopeDecision,
@@ -137,6 +138,8 @@ var placementDecisionResource = servedResource{
 	namespacedCheck:   CheckPlacementDecisionNamespaced,
 }
 
+var errMissingDecisionNamespace = errors.New("environment.decisionNamespace is required")
+
 var placementDecisionProducer = profile{
 	name:     PlacementDecisionProducerProfile,
 	api:      PlacementDecisionAPI,
@@ -148,17 +151,29 @@ var placementDecisionProducer = profile{
 		return Environment{
 			DecisionNamespace: o.DecisionNamespace,
 			SchedulerName:     o.SchedulerName,
-			ObservedDecisions: []ObjectReference{},
+			ObservedDecisions: []ObservedDecision{},
 		}
 	},
 	validateEnvironment: func(e Environment) error {
-		if e.DecisionNamespace == "" {
-			return errors.New("decision-namespace is required: select the namespace a scheduler publishes to")
+		if e.InventoryNamespace != "" || e.ClusterManager != "" || e.ExpectedClusters != 0 || len(e.ObservedProfiles) != 0 {
+			return errors.New("PlacementDecision report contains ClusterProfile environment data")
 		}
-		return nil
+		if e.SchedulerName != "" && strings.TrimSpace(e.SchedulerName) == "" {
+			return errors.New("scheduler-name cannot contain only whitespace")
+		}
+		if strings.TrimSpace(e.DecisionNamespace) == "" {
+			return errMissingDecisionNamespace
+		}
+		return validateNamespaceName(e.DecisionNamespace)
 	},
 	observed: func(e Environment) (string, string, []ObjectReference) {
-		return "decision", e.DecisionNamespace, e.ObservedDecisions
+		refs := make([]ObjectReference, 0, len(e.ObservedDecisions)+len(e.RelatedDecisions))
+		for _, group := range [][]ObservedDecision{e.ObservedDecisions, e.RelatedDecisions} {
+			for _, d := range group {
+				refs = append(refs, d.ObjectReference)
+			}
+		}
+		return "decision", e.DecisionNamespace, refs
 	},
 	namespaceColumn: "Decision namespace",
 	observe:         observePlacementDecisions,
@@ -198,38 +213,121 @@ type decisionSnapshot struct {
 	// profiles are the ClusterProfiles in every namespace a reference points to.
 	profiles      map[types.NamespacedName]bool
 	profileErrors map[string]error
+	// Namespaces not attempted after the shared context ended.
+	unlisted map[string]bool
+}
+
+func listPlacementDecisions(ctx context.Context, o Options) (*cp.PlacementDecisionList, error) {
+	decisions, err := clientFor(ctx, func() inventoryclient.PlacementDecisionInterface {
+		api := o.ClusterInventory.ApisV1alpha2()
+		if invalidClient(api) {
+			return nil
+		}
+		return api.PlacementDecisions(o.DecisionNamespace)
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, err := decisions.List(ctx, metav1.ListOptions{})
+	if list == nil && err == nil {
+		return nil, errors.New("PlacementDecision client returned a nil list")
+	}
+	return list, err
 }
 
 func observePlacementDecisions(
 	ctx context.Context,
 	o Options,
 	r *ConformanceReport,
+	checks map[string]bool,
 ) (func(Requirement) TestResult, error) {
 	if err := readNamespace(ctx, o, "decision", o.DecisionNamespace); err != nil {
 		return nil, err
 	}
 	s := decisionSnapshot{schedulerName: o.SchedulerName}
-	s.resources, s.apiError = serverResources(ctx, o.Kubernetes.Discovery())
+	s.discovered = discoverResource(ctx, o, checks, placementDecisionResource)
 	s.listError = s.apiError
-	if s.apiError == nil {
+	needsList := len(checks) != 1 || !checks[CheckPlacementDecisionNamespaced]
+	if s.apiError == nil && needsList {
 		var list *cp.PlacementDecisionList
-		list, s.listError = o.ClusterInventory.ApisV1alpha2().PlacementDecisions(o.DecisionNamespace).List(
-			ctx,
-			metav1.ListOptions{},
-		)
+		list, s.listError = listPlacementDecisions(ctx, o)
 		if s.listError == nil {
 			slices.SortFunc(list.Items, func(a, b cp.PlacementDecision) int { return strings.Compare(a.Name, b.Name) })
-			s.namespaceDecisions = list.Items
-			s.decisions, s.unattributed = selectSchedulerSlices(list.Items, o.SchedulerName)
-			s.indexesByKey = s.observedIndexesByKey()
-			s.groups = groupDecisions(s.decisions)
+			s.selectDecisions(list.Items)
 		}
 	}
-	s.profiles, s.profileErrors = listReferencedProfiles(ctx, o, s.decisions)
-	for _, d := range s.decisions {
-		r.Environment.ObservedDecisions = append(r.Environment.ObservedDecisions, referenceTo(d.ObjectMeta))
+	interruption := observationContextError(ctx, s.listError)
+	if s.listError == nil && checks[CheckReferenceResolution] {
+		interruption = s.listReferencedProfiles(ctx, o)
 	}
-	return func(req Requirement) TestResult { return checkDecisions(req, s) }, nil
+	r.Environment.ObservedDecisions = recordDecisions(s.decisions)
+	r.Environment.RelatedDecisions = recordDecisions(s.relatedDecisions())
+	return func(req Requirement) TestResult { return checkDecisions(req, s) }, interruption
+}
+
+var recordedDecisionLabels = []string{
+	cp.DecisionKeyLabel, decisionRevisionLabel, cp.DecisionIndexLabel, cp.PlacementKeyLabel,
+}
+
+func recordDecisions(decisions []cp.PlacementDecision) []ObservedDecision {
+	records := make([]ObservedDecision, 0, len(decisions))
+	for _, d := range decisions {
+		scheduler := d.SchedulerName
+		observed := ObservedDecision{
+			ObjectReference: referenceTo(d.ObjectMeta),
+			SchedulerName:   &scheduler,
+			Labels:          DecisionLabels{},
+		}
+		for _, key := range recordedDecisionLabels {
+			if value, ok := d.Labels[key]; ok {
+				observed.Labels[key] = &value
+			}
+		}
+		records = append(records, observed)
+	}
+	return records
+}
+
+// Retain the metadata that can affect checks across the scheduler filter.
+// Include all revisions of a selected key: a named sibling can attribute an
+// otherwise unnamed index to a different scheduler.
+func (s decisionSnapshot) relatedDecisions() []cp.PlacementDecision {
+	if len(s.decisions) == len(s.namespaceDecisions) {
+		return nil
+	}
+	selected, keys := map[string]bool{}, map[string]bool{}
+	bases := map[sliceGroupID]bool{}
+	for _, d := range s.decisions {
+		selected[d.Name] = true
+		if key := d.Labels[cp.DecisionKeyLabel]; key != "" {
+			keys[key] = true
+		}
+		if base, index := splitSliceName(d.Name); index != "" {
+			bases[sliceGroupID{base, d.Labels[decisionRevisionLabel]}] = true
+		}
+	}
+	var related []cp.PlacementDecision
+	for _, d := range s.namespaceDecisions {
+		if selected[d.Name] {
+			continue
+		}
+		key := d.Labels[cp.DecisionKeyLabel]
+		base, suffix := splitSliceName(d.Name)
+		sameBase := suffix != "" && bases[sliceGroupID{base, d.Labels[decisionRevisionLabel]}]
+		index := decimalIndex(d.Labels[cp.DecisionIndexLabel])
+		unkeyed := key == "" && strings.TrimSpace(d.SchedulerName) == "" && index != "" && index != "0"
+		if keys[key] || sameBase || unkeyed {
+			related = append(related, d)
+		}
+	}
+	return related
+}
+
+func (s *decisionSnapshot) selectDecisions(decisions []cp.PlacementDecision) {
+	s.namespaceDecisions = decisions
+	s.decisions, s.unattributed = selectSchedulerSlices(decisions, s.schedulerName)
+	s.indexesByKey = s.observedIndexesByKey()
+	s.groups = groupDecisions(s.decisions)
 }
 
 // A group is identified by a decision key or name base within a namespace and revision.
@@ -248,7 +346,7 @@ func selectSchedulerSlices(
 	matches := map[sliceGroupID]bool{}
 	for _, d := range decisions {
 		key := d.Labels[cp.DecisionKeyLabel]
-		if key != "" && (d.SchedulerName == scheduler || strings.TrimSpace(d.SchedulerName) != "") {
+		if key != "" && strings.TrimSpace(d.SchedulerName) != "" {
 			id := sliceGroupID{key, d.Labels[decisionRevisionLabel]}
 			matches[id] = matches[id] || d.SchedulerName == scheduler
 		}
@@ -286,13 +384,10 @@ func groupDecisions(decisions []cp.PlacementDecision) []decisionGroup {
 
 // listReferencedProfiles lists ClusterProfiles once per referenced namespace,
 // which may lie outside the decision namespace.
-func listReferencedProfiles(
-	ctx context.Context,
-	o Options,
-	decisions []cp.PlacementDecision,
-) (map[types.NamespacedName]bool, map[string]error) {
+func (s *decisionSnapshot) listReferencedProfiles(ctx context.Context, o Options) error {
+	var interruptions []error
 	namespaces := []string{}
-	for _, d := range decisions {
+	for _, d := range s.decisions {
 		for _, e := range d.Decisions {
 			if ref := profileRef(d, e); validProfileRef(ref) {
 				namespaces = append(namespaces, ref.Namespace)
@@ -300,18 +395,35 @@ func listReferencedProfiles(
 		}
 	}
 	slices.Sort(namespaces)
-	profiles, errs := map[types.NamespacedName]bool{}, map[string]error{}
+	s.profiles = map[types.NamespacedName]bool{}
+	s.profileErrors = map[string]error{}
+	s.unlisted = map[string]bool{}
 	for _, namespace := range slices.Compact(namespaces) {
-		list, err := o.ClusterInventory.ApisV1alpha2().ClusterProfiles(namespace).List(ctx, metav1.ListOptions{})
+		// An injected client may use a shorter deadline for a single list.
+		// Only the shared context can stop lookups in other namespaces.
+		if ctx.Err() != nil {
+			s.unlisted[namespace] = true
+			continue
+		}
+		list, err := listClusterProfiles(ctx, o, namespace)
 		if err != nil {
-			errs[namespace] = err
+			s.profileErrors[namespace] = err
+			// A later cancellation belongs to the request it interrupts.
+			if cause := observationContextError(ctx, err); cause != nil {
+				interruptions = append(interruptions,
+					fmt.Errorf("list referenced ClusterProfiles in namespace %q: %w", namespace, cause))
+			}
 			continue
 		}
 		for _, p := range list.Items {
-			profiles[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = true
+			s.profiles[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = true
 		}
 	}
-	return profiles, errs
+	if n := len(s.unlisted); n > 0 {
+		cause := observationContextError(ctx, ctx.Err())
+		interruptions = append(interruptions, fmt.Errorf("skipped %d reference namespaces: %w", n, cause))
+	}
+	return errors.Join(interruptions...)
 }
 
 // profileRef resolves a reference; an empty namespace means the decision's own.
@@ -356,6 +468,9 @@ func decimalIndex(value string) string {
 func checkDecisions(req Requirement, s decisionSnapshot) TestResult {
 	if req.ID == CheckPlacementDecisionAPIAvailability || req.ID == CheckPlacementDecisionNamespaced {
 		return checkAPI(req, s.discovered, placementDecisionResource, s.listError)
+	}
+	if s.apiError != nil {
+		return outcome(req, Unknown, "API discovery failed: "+s.apiError.Error())
 	}
 	if s.listError != nil {
 		return outcome(req, Unknown, "Cannot list placement decisions: "+s.listError.Error())
@@ -412,7 +527,7 @@ func checkReferences(req Requirement, s decisionSnapshot) TestResult {
 				missing = append(missing, invalidRefDescription(ref))
 			} else if s.profileErrors[ref.Namespace] != nil {
 				unavailable = append(unavailable, ref.Namespace)
-			} else if !s.profiles[ref] {
+			} else if !s.unlisted[ref.Namespace] && !s.profiles[ref] {
 				missing = append(missing, ref.String())
 			}
 		}
@@ -439,6 +554,12 @@ func checkReferences(req Requirement, s decisionSnapshot) TestResult {
 			reasons = append(reasons, namespace+": "+s.profileErrors[namespace].Error())
 		}
 		messages = append(messages, "Cannot list ClusterProfiles in "+strings.Join(reasons, "; "))
+		if state != Failed {
+			state = Unknown
+		}
+	}
+	if n := len(s.unlisted); n > 0 {
+		messages = append(messages, fmt.Sprintf("Skipped %d reference namespaces after interruption", n))
 		if state != Failed {
 			state = Unknown
 		}
