@@ -1,12 +1,16 @@
 # Release Process
 
-## Plugin OCI images
+## Plugin and AddOn OCI images
 
 Plugin binaries are released as OCI images built with [Docker Buildx](https://docs.docker.com/build/buildx/). The plugin binary is placed under `/bin/<plugin_name>-plugin` (e.g. `/bin/secretreader-plugin`); when the image is mounted at `/plugin`, the executable path is `/plugin/bin/<plugin_name>-plugin`.
 
+The AddOn images are `addon-webhook`, `otel-collector-addon-manager`,
+`cert-manager-addon-manager` and `coredns-addon-manager`. Each runs as a
+separate workload. The [AddOn guide](docs/addons.md) describes their Helm charts.
+
 ### Versioning
 
-Plugin OCI images are tagged with the same version as the repository release tag. For example, pushing `v0.2.0` publishes all plugin images with tag `v0.2.0`.
+Plugin and AddOn OCI images are tagged with the same version as the repository release tag. For example, pushing `v0.2.0` publishes all plugin and AddOn images with tag `v0.2.0`.
 
 ### Prerequisites
 
@@ -24,7 +28,7 @@ See the [registry.k8s.io README](https://github.com/kubernetes/k8s.io/tree/main/
 
 1. Push a signed release tag (e.g. `git tag -s v1.0.0 && git push origin v1.0.0`).
 2. Create a draft GitHub release for the tag (e.g. `gh release create v1.0.0 --draft --generate-notes --verify-tag`).
-3. The test-infra postsubmit job builds all plugin images and pushes them to the staging registry (`us-central1-docker.pkg.dev/k8s-staging-images/cluster-inventory-api`).
+3. The test-infra postsubmit job builds all plugin and AddOn images and pushes them to the staging registry (`us-central1-docker.pkg.dev/k8s-staging-images/cluster-inventory-api`).
 4. Create a promotion PR in `kubernetes/k8s.io` using [`kpromo`](https://github.com/kubernetes-sigs/promo-tools):
    ```bash
    kpromo pr \
@@ -33,7 +37,7 @@ See the [registry.k8s.io README](https://github.com/kubernetes/k8s.io/tree/main/
      --tag v1.0.0 \
      --staging-repo us-central1-docker.pkg.dev/k8s-staging-images/cluster-inventory-api
    ```
-5. After the promotion PR is reviewed and merged, the images become available at `registry.k8s.io/cluster-inventory-api/<plugin>:<tag>`.
+5. After the promotion PR is reviewed and merged, the images become available at `registry.k8s.io/cluster-inventory-api/<image>:<tag>`.
 6. Publish the draft GitHub release and close the release issue.
 
 A release checklist is available as an [issue template](.github/ISSUE_TEMPLATE/NEW_RELEASE.md).
@@ -44,7 +48,7 @@ into the release changelog.
 ### Local build
 
 - Run `make docker-build PLUGIN_NAME=<name>` to build a single plugin image locally (e.g. `make docker-build PLUGIN_NAME=secretreader`). The image is tagged as `<plugin_name>:latest` by default.
-- Run `make release-staging VERSION=<tag> REGISTRY=<registry>` to build and push all plugin images to a staging registry.
+- `make release-staging VERSION=<tag> REGISTRY=<registry>` builds and pushes all plugin and AddOn images to the selected staging registry.
 
 ## Project release (optional)
 

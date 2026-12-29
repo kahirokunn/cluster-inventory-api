@@ -55,6 +55,14 @@ The `PlacementDecision API` solves the integration explosion problem:
 - **Enables consumer portability**: New consumers work with all schedulers by implementing one standard API.
 - **Simplifies RBAC**: One resource schema to secure instead of different permissions for each scheduler's API.
 
+## AddOn API
+
+A platform team uses an `AddOnClass` to offer a service. An `AddOn` requests
+that service for a single ClusterProfile. The [AddOn guide](docs/addons.md)
+covers the Alpha API, Go library, admission rules and independently packaged
+managers for OpenTelemetry Collector, cert-manager and CoreDNS. The webhook and
+the managers are a nested Go module in [`addons/`](addons).
+
 ## Plugin OCI Images
 
 Published plugin images and runtime consumption patterns are documented in
