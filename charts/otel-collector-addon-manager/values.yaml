@@ -1,0 +1,15 @@
+replicaCount: 2
+managerName: collector.observability.multicluster.x-k8s.io
+image:
+  repository: registry.k8s.io/cluster-inventory-api/otel-collector-addon-manager
+  tag: ""
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+
+metrics:
+  # Serve Prometheus metrics over HTTPS. Each request needs a token that is
+  # authorized to GET the /metrics non-resource URL.
+  enabled: false
+  port: 8443
