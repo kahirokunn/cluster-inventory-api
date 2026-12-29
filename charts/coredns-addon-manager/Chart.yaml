@@ -1,0 +1,12 @@
+apiVersion: v2
+name: coredns-addon-manager
+description: Manage CoreDNS installations through ClusterProfile AddOns
+version: 0.1.0
+appVersion: "dev"
+annotations:
+  parameterGroup: dns.multicluster.x-k8s.io
+  parameterResource: corednsparameters
+dependencies:
+  - name: addon-manager-common
+    version: 0.1.0
+    repository: file://../addon-manager-common
