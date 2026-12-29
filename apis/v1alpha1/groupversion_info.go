@@ -42,6 +42,11 @@ const (
 	// PlacementDecisionKind is the resource kind for PlacementDecision.
 	PlacementDecisionKind     = "PlacementDecision"
 	placementDecisionResource = "placementdecisions"
+
+	AddOnClassKind     = "AddOnClass"
+	addonClassResource = "addonclasses"
+	AddOnKind          = "AddOn"
+	addonResource      = "addons"
 )
 
 var (
@@ -90,6 +95,11 @@ var (
 		Version:  Version,
 		Resource: placementDecisionResource,
 	}
+
+	AddOnClassSchemeGroupVersionKind     = schema.GroupVersionKind{Group: Group, Version: Version, Kind: AddOnClassKind}
+	AddOnClassSchemeGroupVersionResource = schema.GroupVersionResource{Group: Group, Version: Version, Resource: addonClassResource}
+	AddOnSchemeGroupVersionKind          = schema.GroupVersionKind{Group: Group, Version: Version, Kind: AddOnKind}
+	AddOnSchemeGroupVersionResource      = schema.GroupVersionResource{Group: Group, Version: Version, Resource: addonResource}
 
 	// AddToScheme adds the types in this group-version to the given scheme.
 	AddToScheme = SchemeBuilder.AddToScheme

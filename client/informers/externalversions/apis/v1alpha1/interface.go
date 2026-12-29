@@ -23,6 +23,10 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
+	// AddOns returns a AddOnInformer.
+	AddOns() AddOnInformer
+	// AddOnClasses returns a AddOnClassInformer.
+	AddOnClasses() AddOnClassInformer
 	// ClusterProfiles returns a ClusterProfileInformer.
 	ClusterProfiles() ClusterProfileInformer
 	// PlacementDecisions returns a PlacementDecisionInformer.
@@ -38,6 +42,16 @@ type version struct {
 // New returns a new Interface.
 func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakListOptions internalinterfaces.TweakListOptionsFunc) Interface {
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
+}
+
+// AddOns returns a AddOnInformer.
+func (v *version) AddOns() AddOnInformer {
+	return &addOnInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// AddOnClasses returns a AddOnClassInformer.
+func (v *version) AddOnClasses() AddOnClassInformer {
+	return &addOnClassInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // ClusterProfiles returns a ClusterProfileInformer.

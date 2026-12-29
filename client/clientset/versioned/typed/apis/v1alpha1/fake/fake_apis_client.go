@@ -27,6 +27,14 @@ type FakeApisV1alpha1 struct {
 	*testing.Fake
 }
 
+func (c *FakeApisV1alpha1) AddOns(namespace string) v1alpha1.AddOnInterface {
+	return newFakeAddOns(c, namespace)
+}
+
+func (c *FakeApisV1alpha1) AddOnClasses(namespace string) v1alpha1.AddOnClassInterface {
+	return newFakeAddOnClasses(c, namespace)
+}
+
 func (c *FakeApisV1alpha1) ClusterProfiles(namespace string) v1alpha1.ClusterProfileInterface {
 	return newFakeClusterProfiles(c, namespace)
 }
