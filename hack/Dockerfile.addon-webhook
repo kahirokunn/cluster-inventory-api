@@ -1,0 +1,36 @@
+# Copyright The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+WORKDIR /src
+# The module download is the same for every platform, so a multi-platform
+# build runs it once.
+COPY go.mod go.sum ./
+COPY addons/go.mod addons/go.sum ./addons/
+RUN go mod download && cd addons && go mod download
+ARG TARGETOS
+ARG TARGETARCH
+ENV CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
+# Copy only what the build of the webhook reads, so that a change to another
+# program keeps the layers. The build cache is shared with the manager images.
+COPY apis ./apis
+COPY addons/internal ./addons/internal
+COPY addons/cmd/core ./addons/cmd/core
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    cd addons && go build -trimpath -ldflags="-s -w" -o /out/addon-webhook ./cmd/core/addon-webhook
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=builder /out/addon-webhook /addon-webhook
+USER 65532:65532
+ENTRYPOINT ["/addon-webhook"]

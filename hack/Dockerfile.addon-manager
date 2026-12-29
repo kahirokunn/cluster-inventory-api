@@ -1,0 +1,63 @@
+# Copyright The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# MANAGER is the name of a directory under addons/cmd/managers. The image holds
+# every program in that directory: the manager itself, as /bin/manager, and any
+# helper program beside it under the name of its own directory.
+
+# The module download is the same for every manager and platform.
+FROM --platform=$BUILDPLATFORM golang:1.26 AS base
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY addons/go.mod addons/go.sum ./addons/
+RUN go mod download && cd addons && go mod download
+
+# The credential plugins are the same for every manager. This stage does not
+# declare MANAGER, so the manager images share its layers.
+FROM base AS plugins
+ARG TARGETOS
+ARG TARGETARCH
+ENV CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
+COPY pkg/credentialplugin ./pkg/credentialplugin
+COPY plugins ./plugins
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -ldflags="-s -w" -o /out/kubeconfig-secretreader-plugin ./plugins/kubeconfig-secretreader/cmd/plugin && \
+    go build -trimpath -ldflags="-s -w" -o /out/secretreader-plugin ./plugins/secretreader/cmd/plugin
+
+FROM base AS builder
+ARG MANAGER
+# A manager may ship files beside its binary. Its optional assets.mk writes
+# them. The pattern matches nothing for a manager without one. The files do
+# not depend on the platform, so a multi-platform build writes them once.
+COPY addons/cmd/managers/${MANAGER}/assets.m[k] /assets/
+RUN mkdir -p /out && if [ -f /assets/assets.mk ]; then make -f /assets/assets.mk assets DEST=/out; fi
+ARG TARGETOS
+ARG TARGETARCH
+ENV CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
+# Copy only what the build of this manager reads, so that a change to another
+# program keeps the layers.
+COPY apis ./apis
+COPY pkg ./pkg
+COPY addons/pkg ./addons/pkg
+COPY addons/internal ./addons/internal
+COPY addons/cmd/managers/${MANAGER} ./addons/cmd/managers/${MANAGER}
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    cd addons && go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/managers/${MANAGER}/... && \
+    mv /out/${MANAGER} /out/manager
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=plugins /out/ /bin/
+COPY --from=builder /out/ /bin/
+USER 65532:65532
+ENTRYPOINT ["/bin/manager"]
