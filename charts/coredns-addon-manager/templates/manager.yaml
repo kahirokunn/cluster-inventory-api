@@ -1,0 +1,3 @@
+{{- /* Targets pull the manager image for the DNS readiness probe that runs beside CoreDNS. */}}
+{{- $_ := set . "managerArgs" (list (printf "--probe-image=%s" (include "addon-manager.image" .))) }}
+{{ include "addon-manager.resources" . }}

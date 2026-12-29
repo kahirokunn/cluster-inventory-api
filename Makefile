@@ -2,6 +2,10 @@
 IMG ?= controller:latest
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
 ENVTEST_K8S_VERSION = 1.35.0
+LOCALBIN ?= $(shell pwd)/bin
+# The AddOn webhook and managers live in a nested module so that their
+# dependencies stay out of the API module.
+ADDONS_DIR := addons
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -63,6 +67,11 @@ vet: ## Run go vet against code.
 .PHONY: test
 test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+
+.PHONY: test-addons
+test-addons: envtest ## Run the tests of the nested AddOn module.
+	cd $(ADDONS_DIR) && go vet ./... && \
+		KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./...
 
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 .PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
@@ -129,6 +138,18 @@ lint: golangci-lint ## Run golangci-lint linter & yamllint
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	$(GOLANGCI_LINT) run --fix
 
+.PHONY: lint-addons
+lint-addons: golangci-lint ## Run golangci-lint on the nested AddOn module.
+	cd $(ADDONS_DIR) && $(GOLANGCI_LINT) run
+
+.PHONY: update-addon-chart
+update-addon-chart: controller-gen ## Generate the RBAC rules, webhook configuration and CRDs of the AddOn charts.
+	CONTROLLER_GEN=$(CONTROLLER_GEN) hack/update-addon-chart.sh
+
+.PHONY: verify-addon-chart
+verify-addon-chart: controller-gen ## Verify that the generated parts of the AddOn charts are up to date.
+	CONTROLLER_GEN=$(CONTROLLER_GEN) hack/update-addon-chart.sh --verify
+
 ##@ Build
 
 .PHONY: build-secretreader-plugin
@@ -140,11 +161,57 @@ build-kubeconfig-secretreader-plugin: manifests generate fmt vet ## Build kubeco
 	go build -o ./bin/kubeconfig-secretreader-plugin ./plugins/kubeconfig-secretreader/cmd/plugin
 
 .PHONY: build
-build: build-secretreader-plugin build-kubeconfig-secretreader-plugin ## Build all plugin binaries.
+build: build-secretreader-plugin build-kubeconfig-secretreader-plugin build-addon-webhook build-addon-managers ## Build plugins and AddOn components.
 
 .PHONY: build-controller-example
 build-controller-example: ## Build controller example binary.
 	go build -o ./examples/controller-example/controller-example.bin ./examples/controller-example
+
+.PHONY: build-addon-webhook
+build-addon-webhook: ## Build the AddOn admission webhook binary.
+	cd $(ADDONS_DIR) && go build -o $(LOCALBIN)/ ./cmd/core/...
+
+# Each directory under cmd/managers is one manager. Its name is the name of
+# the manager's image and chart. The directory holds the manager, the helper
+# programs that ship in its image and, optionally, an assets.mk whose "assets"
+# target writes the files that the manager needs beside its binary.
+ADDON_MANAGERS := $(sort $(notdir $(wildcard $(ADDONS_DIR)/cmd/managers/*)))
+ADDON_COMPONENTS := addon-webhook $(ADDON_MANAGERS)
+
+.PHONY: build-addon-managers
+build-addon-managers: ## Build the AddOn Manager binaries, their helper programs and assets.
+	@set -e; for assets in $(wildcard $(ADDONS_DIR)/cmd/managers/*/assets.mk); do \
+		$(MAKE) -f $$assets assets DEST=$(LOCALBIN); \
+	done
+	cd $(ADDONS_DIR) && go build -o $(LOCALBIN)/ ./cmd/managers/...
+
+ADDON_WEBHOOK_IMG ?= addon-webhook:dev
+.PHONY: docker-build-addon-webhook
+docker-build-addon-webhook: ## Build the AddOn webhook image (ADDON_WEBHOOK_IMG defaults to addon-webhook:dev).
+	$(CONTAINER_TOOL) build -f hack/Dockerfile.addon-webhook -t $(ADDON_WEBHOOK_IMG) .
+
+ADDON_OUTPUT ?= type=oci,dest=$(LOCALBIN)/$$component.tar
+.PHONY: addon-images
+addon-images: | $(LOCALBIN) ## Build multi-platform AddOn OCI archives in bin/.
+	@set -e; for component in $(ADDON_COMPONENTS); do \
+		file=hack/Dockerfile.addon-manager; \
+		if [ "$$component" = addon-webhook ]; then file=hack/Dockerfile.addon-webhook; fi; \
+		$(CONTAINER_TOOL) buildx build -f $$file --build-arg MANAGER=$$component \
+			--platform=$(PLATFORMS) -t $(if $(REGISTRY),$(REGISTRY)/)$$component:$(VERSION) \
+			--attest type=provenance,mode=max --attest type=sbom \
+			--output $(ADDON_OUTPUT) .; \
+	done
+
+.PHONY: addon-charts
+addon-charts: | $(LOCALBIN) ## Package standalone AddOn charts with their library dependency and image version.
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	cp -R charts "$$tmp/"; \
+	for chart in $(ADDON_COMPONENTS); do \
+		dir="$$tmp/charts/$$chart"; \
+		helm dependency update "$$dir" --skip-refresh; \
+		helm lint "$$dir"; \
+		helm package "$$dir" --destination $(LOCALBIN) --app-version $(VERSION) $(if $(filter v%,$(VERSION)),--version $(patsubst v%,%,$(VERSION))); \
+	done
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
@@ -197,7 +264,7 @@ STAGING_REGISTRY ?= us-central1-docker.pkg.dev/k8s-staging-images/cluster-invent
 RELEASE_REGISTRY := $(if $(REGISTRY),$(REGISTRY),$(STAGING_REGISTRY))
 
 .PHONY: release-staging
-release-staging: ## Build and push all plugin images to the staging registry (VERSION required)
+release-staging: ## Build and push plugin and AddOn images to the staging registry (VERSION required)
 	@[ "$(origin VERSION)" = "command line" ] || [ "$(origin VERSION)" = "environment" ] \
 		|| { echo "VERSION must be set explicitly (e.g. VERSION=v0.1.0)"; exit 1; }
 	@set -e; \
@@ -208,6 +275,7 @@ release-staging: ## Build and push all plugin images to the staging registry (VE
 			VERSION=$(VERSION) \
 			PLATFORMS=$(PLATFORMS); \
 	done
+	$(MAKE) addon-images REGISTRY=$(RELEASE_REGISTRY) ADDON_OUTPUT=type=registry
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
@@ -241,7 +309,6 @@ undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.
 ##@ Dependencies
 
 ## Location to install dependencies to
-LOCALBIN ?= $(shell pwd)/bin
 $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
 

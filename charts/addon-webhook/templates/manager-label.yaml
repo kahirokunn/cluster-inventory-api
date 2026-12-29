@@ -1,0 +1,27 @@
+{{- $name := include "addon-webhook.fullname" . -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-manager
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [multicluster.x-k8s.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [addonclasses]
+  validations:
+    - expression: >-
+        !has(object.metadata.labels) ||
+        !('multicluster.x-k8s.io/addon-manager' in object.metadata.labels) ||
+        object.metadata.labels['multicluster.x-k8s.io/addon-manager'] == object.spec.manager.name
+      message: The addon-manager label must match spec.manager.name
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-manager
+spec:
+  policyName: {{ $name }}-manager
+  validationActions: [Deny]

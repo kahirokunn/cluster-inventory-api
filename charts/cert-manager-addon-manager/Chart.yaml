@@ -1,0 +1,12 @@
+apiVersion: v2
+name: cert-manager-addon-manager
+description: Manage CertManager installations through ClusterProfile AddOns
+version: 0.1.0
+appVersion: "dev"
+annotations:
+  parameterGroup: certificates.multicluster.x-k8s.io
+  parameterResource: certmanagerparameters
+dependencies:
+  - name: addon-manager-common
+    version: 0.1.0
+    repository: file://../addon-manager-common

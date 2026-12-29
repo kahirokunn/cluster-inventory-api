@@ -20,6 +20,10 @@ Clients using either API version read and write the same stored objects without
 a conversion webhook. For example, a cluster manager can keep writing a
 `ClusterProfile` through `v1alpha1` while a consumer reads it through `v1alpha2`.
 
+The [AddOn API](addons.md) has its own version lifecycle. The Alpha
+`AddOnClass` and `AddOn` CRDs serve and store `v1alpha1`. The deprecation
+below applies only to ClusterProfile and PlacementDecision.
+
 ## Deprecation and Removal Notes
 
 We plan to stop serving `v1alpha1` (`served: false`) in the release that introduces

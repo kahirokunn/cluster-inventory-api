@@ -17,6 +17,10 @@ limitations under the License.
 
 package v1alpha1
 
+type AddOnExpansion interface{}
+
+type AddOnClassExpansion interface{}
+
 type ClusterProfileExpansion interface{}
 
 type PlacementDecisionExpansion interface{}

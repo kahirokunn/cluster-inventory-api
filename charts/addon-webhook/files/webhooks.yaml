@@ -1,0 +1,48 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-multicluster-x-k8s-io-v1alpha1-addon
+  failurePolicy: Fail
+  matchPolicy: Equivalent
+  name: addon-update.multicluster.x-k8s.io
+  rules:
+  - apiGroups:
+    - multicluster.x-k8s.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - UPDATE
+    resources:
+    - addons
+  sideEffects: None
+  timeoutSeconds: 10
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-multicluster-x-k8s-io-v1alpha1-addonclass
+  failurePolicy: Fail
+  matchPolicy: Equivalent
+  name: addonclass-delete.multicluster.x-k8s.io
+  rules:
+  - apiGroups:
+    - multicluster.x-k8s.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - DELETE
+    resources:
+    - addonclasses
+  sideEffects: None
+  timeoutSeconds: 10

@@ -1,0 +1,49 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: opentelemetrycollectorparameters.observability.multicluster.x-k8s.io
+spec:
+  group: observability.multicluster.x-k8s.io
+  scope: Namespaced
+  names:
+    kind: OpenTelemetryCollectorParameters
+    plural: opentelemetrycollectorparameters
+    singular: opentelemetrycollectorparameters
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              properties:
+                replicas: {type: integer, minimum: 1}
+                image:
+                  type: object
+                  properties:
+                    repository: {type: string, minLength: 1}
+                    tag: {type: string, minLength: 1}
+                clusterName: {type: string, minLength: 1}
+                resourceAttributes:
+                  type: object
+                  additionalProperties: {type: string}
+                receivers:
+                  type: object
+                  minProperties: 1
+                  additionalProperties:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                prometheusRemoteWrite:
+                  type: object
+                  required: [endpoint, tls]
+                  properties:
+                    endpoint: {type: string, minLength: 1}
+                    tls:
+                      type: object
+                      required: [enabled]
+                      properties:
+                        enabled: {type: boolean}

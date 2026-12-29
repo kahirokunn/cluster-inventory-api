@@ -17,6 +17,22 @@ limitations under the License.
 
 package v1alpha1
 
+// AddOnListerExpansion allows custom methods to be added to
+// AddOnLister.
+type AddOnListerExpansion interface{}
+
+// AddOnNamespaceListerExpansion allows custom methods to be added to
+// AddOnNamespaceLister.
+type AddOnNamespaceListerExpansion interface{}
+
+// AddOnClassListerExpansion allows custom methods to be added to
+// AddOnClassLister.
+type AddOnClassListerExpansion interface{}
+
+// AddOnClassNamespaceListerExpansion allows custom methods to be added to
+// AddOnClassNamespaceLister.
+type AddOnClassNamespaceListerExpansion interface{}
+
 // ClusterProfileListerExpansion allows custom methods to be added to
 // ClusterProfileLister.
 type ClusterProfileListerExpansion interface{}

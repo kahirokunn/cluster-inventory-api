@@ -30,6 +30,7 @@ package access
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -122,12 +123,20 @@ func NewFromFile(path string) (*Config, error) {
 	return &providers, nil
 }
 
+// These errors let callers describe configuration failures without exposing
+// URLs, credentials or profile-sourced plugin arguments.
+var (
+	ErrNoMatchingAccessor     = errors.New("no matching cluster accessor found")
+	ErrUnsupportedProxyScheme = errors.New("unsupported proxy URL scheme")
+	ErrInvalidProxyURL        = errors.New("failed to parse proxy URL")
+)
+
 // BuildConfigFromCP builds a rest.Config from the given ClusterProfile
 func (c *Config) BuildConfigFromCP(clusterprofile *v1alpha2.ClusterProfile) (*rest.Config, error) {
 	// 1. obtain the correct clusterAccessor from the CP
 	clusterAccessor := c.getClusterAccessorFromClusterProfile(clusterprofile)
 	if clusterAccessor == nil {
-		return nil, fmt.Errorf("no matching cluster accessor found for cluster profile %q", clusterprofile.Name)
+		return nil, fmt.Errorf("%w for cluster profile %q", ErrNoMatchingAccessor, clusterprofile.Name)
 	}
 
 	// 2. Get Exec Config
@@ -180,15 +189,15 @@ func (c *Config) BuildConfigFromCP(clusterprofile *v1alpha2.ClusterProfile) (*re
 	if clusterAccessor.Cluster.ProxyURL != "" {
 		proxyURL, err := url.Parse(clusterAccessor.Cluster.ProxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse proxy URL for cluster profile %q: %w", clusterprofile.Name, err)
+			return nil, fmt.Errorf("%w for cluster profile %q: %w", ErrInvalidProxyURL, clusterprofile.Name, err)
 		}
 		// The same schemes clientcmd accepts for a kubeconfig cluster proxy-url.
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 		default:
 			return nil, fmt.Errorf(
-				"unsupported proxy URL scheme %q for cluster profile %q, must be http, https, or socks5",
-				proxyURL.Scheme, clusterprofile.Name,
+				"%w %q for cluster profile %q, must be http, https, or socks5",
+				ErrUnsupportedProxyScheme, proxyURL.Scheme, clusterprofile.Name,
 			)
 		}
 		config.Proxy = http.ProxyURL(proxyURL)

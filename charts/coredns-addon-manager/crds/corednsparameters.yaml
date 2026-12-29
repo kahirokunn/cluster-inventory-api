@@ -1,0 +1,29 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: corednsparameters.dns.multicluster.x-k8s.io
+spec:
+  group: dns.multicluster.x-k8s.io
+  scope: Namespaced
+  names:
+    kind: CoreDNSParameters
+    plural: corednsparameters
+    singular: corednsparameters
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              properties:
+                replicas: {type: integer, minimum: 1}
+                imageRepository: {type: string, minLength: 1}
+                version: {type: string, minLength: 1}
+                corefile: {type: string, minLength: 1}
+                clusterDomain: {type: string, minLength: 1}
+                serviceIP: {type: string, minLength: 1}

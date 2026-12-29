@@ -1,0 +1,12 @@
+apiVersion: v2
+name: otel-collector-addon-manager
+description: Manage OpenTelemetryCollector installations through ClusterProfile AddOns
+version: 0.1.0
+appVersion: "dev"
+annotations:
+  parameterGroup: observability.multicluster.x-k8s.io
+  parameterResource: opentelemetrycollectorparameters
+dependencies:
+  - name: addon-manager-common
+    version: 0.1.0
+    repository: file://../addon-manager-common
