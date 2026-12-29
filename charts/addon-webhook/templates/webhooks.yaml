@@ -1,0 +1,40 @@
+{{- $method := .Values.tls.method -}}
+{{- if not (has $method (list "rotator" "helm" "certmanager")) -}}
+  {{- fail "tls.method must be rotator, helm, or certmanager" -}}
+{{- end -}}
+{{- if and (eq $method "helm") (or (le (int .Values.tls.helm.certValidityDays) 0) (le (int .Values.tls.helm.caValidityDays) (int .Values.tls.helm.certValidityDays))) -}}
+  {{- fail "tls.helm.caValidityDays must exceed positive tls.helm.certValidityDays" -}}
+{{- end -}}
+{{- $name := include "addon-webhook.fullname" . -}}
+{{- $bundle := "" -}}
+{{- if eq $method "helm" -}}
+  {{- $_ := include "addon-webhook.tls.setup" . -}}
+  {{- $bundle = .addonCA.Cert | b64enc -}}
+{{- end -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "addon-webhook.labels" . | nindent 4 }}
+  {{- if eq $method "certmanager" }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" .Release.Namespace $name | quote }}
+  {{- end }}
+webhooks:
+  {{- /*
+  The webhooks come from the kubebuilder markers on the validators, see
+  hack/update-addon-chart.sh. Only the Service, the CA bundle and the scope of
+  the rules are set here.
+  */}}
+  {{- range (.Files.Get "files/webhooks.yaml" | fromYaml).webhooks }}
+  {{- $_ := mergeOverwrite .clientConfig.service (dict "name" $name "namespace" $.Release.Namespace "port" 443) }}
+  {{- /* The rotator and cert-manager inject the CA bundle at runtime. */}}
+  {{- if eq $method "helm" }}
+  {{- $_ := set .clientConfig "caBundle" $bundle }}
+  {{- end }}
+  {{- range .rules }}
+  {{- $_ := set . "scope" "Namespaced" }}
+  {{- end }}
+  - {{- toYaml . | nindent 4 }}
+  {{- end }}

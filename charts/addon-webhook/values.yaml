@@ -1,0 +1,32 @@
+replicaCount: 2
+
+image:
+  repository: registry.k8s.io/cluster-inventory-api/addon-webhook
+  tag: ""
+  pullPolicy: IfNotPresent
+
+tls:
+  # rotator, helm, or certmanager
+  method: rotator
+  helm:
+    caValidityDays: 3650
+    certValidityDays: 365
+    renewOnUpgrade: false
+  certManager:
+    # Set to an issuer that places its CA certificate in the issued Secret.
+    issuerRef: {}
+    duration: 2160h
+    renewBefore: 720h
+
+metrics:
+  # Serve Prometheus metrics over HTTPS. Each request needs a token that is
+  # authorized to GET the /metrics non-resource URL.
+  enabled: false
+  port: 8443
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
