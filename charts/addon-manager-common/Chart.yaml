@@ -1,0 +1,5 @@
+apiVersion: v2
+name: addon-manager-common
+description: Shared Deployment and inventory permissions for AddOn Managers
+type: library
+version: 0.1.0
